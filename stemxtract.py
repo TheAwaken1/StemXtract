@@ -16,6 +16,13 @@ import shutil  # Added, used for file operations like copying
 import platform
 import tempfile
 import yt_dlp
+import json
+from dataclasses import replace
+from importlib.util import find_spec
+from pathlib import Path
+from audio_export import AUDIO_FORMATS, DEFAULT_AUDIO_FORMAT, VIDEO_EXTENSIONS, export_audio, extract_video_audio
+from stable_uploads import upload_app_kwargs
+from vocal_edit import VOCAL_EDITOR, make_edit_session, transform_preview
 from typing import List, Dict, Tuple, Optional, Union
 
 # Pedalboard Check
@@ -48,7 +55,9 @@ except ImportError as e:
 from librosa.feature.rhythm import tempo as librosa_tempo
 
 # Constants
-MODELS = ["htdemucs", "mdx", "mdx_extra", "mdx_q"]
+MODELS = ["htdemucs", "mdx", "mdx_extra"]
+if find_spec("diffq") is not None:
+    MODELS.append("mdx_q")
 OUTPUT_DIR = "output"
 SAMPLE_RATE = 44100
 STEM_NAMES = ["drums", "bass", "other", "vocals"]
@@ -212,7 +221,7 @@ def time_stretch_audio(y: np.ndarray, sr: int, target_tempo: float, original_tem
              y = y.astype(np.float32)
 
         # Perform time stretch directly on the array
-        y_stretched = librosa.effects.time_stretch(y, rate=capped_rate)
+        y_stretched = librosa.effects.time_stretch(y.T, rate=capped_rate).T
 
         print(f"Time stretch successful for {name_for_log}.")
         # Time stretching preserves sample rate
@@ -224,21 +233,22 @@ def time_stretch_audio(y: np.ndarray, sr: int, target_tempo: float, original_tem
 # --- End of Time_stretch_audio function ---
 
 # --- Added align_beats function to handle beat alignment ---
-def align_beats(track1_np: np.ndarray, sr1: int, track2_np: np.ndarray, sr2: int) -> tuple[np.ndarray, int]:
-    """Aligns track2_np start to match the first beat of track1_np."""
+def find_beat_shift(track1_np, sr1, track2_np, sr2, *, track2_guide=None, guide_rate=1.0):
+    """Return the signed sample offset that aligns the first detected beats."""
     print("Attempting beat alignment using NumPy arrays...")
     try:
         if track1_np is None or track2_np is None:
             print("Alignment Error: Received None for track data.")
-            return track2_np, sr2
+            return 0
 
         # Convert to mono if stereo to avoid axis issues during resampling
         if track1_np.ndim == 2:
             print("Converting Track 1 to mono for alignment")
             track1_np = np.mean(track1_np, axis=1)  # Shape: (samples,)
-        if track2_np.ndim == 2:
+        track2_reference = track2_np if track2_guide is None else track2_guide
+        if track2_reference.ndim == 2:
             print("Converting Track 2 to mono for alignment")
-            track2_np = np.mean(track2_np, axis=1)  # Shape: (samples,)
+            track2_reference = np.mean(track2_reference, axis=1)
 
         # Downsampling for alignment analysis
         target_sr = 11025  # Target sample rate for alignment
@@ -258,15 +268,15 @@ def align_beats(track1_np: np.ndarray, sr1: int, track2_np: np.ndarray, sr2: int
             track1_np_a = track1_np
 
         if sr2 != target_sr:
-            if len(track2_np) < 10:  # Minimum length to avoid resampling errors
+            if len(track2_reference) < 10:  # Minimum length to avoid resampling errors
                 print("Track 2 too short for resampling, skipping alignment")
-                track2_np_a = track2_np
+                track2_np_a = track2_reference
                 sr2_a = sr2
             else:
-                track2_np_a = librosa.resample(track2_np, orig_sr=sr2, target_sr=target_sr, res_type='kaiser_fast')
+                track2_np_a = librosa.resample(track2_reference, orig_sr=sr2, target_sr=target_sr, res_type='kaiser_fast')
                 sr2_a = target_sr
         else:
-            track2_np_a = track2_np
+            track2_np_a = track2_reference
 
         print("Detecting onsets and beats...")
         try:
@@ -281,7 +291,7 @@ def align_beats(track1_np: np.ndarray, sr1: int, track2_np: np.ndarray, sr2: int
             print(f"Error during onset/beat detection: {detection_err}")
             traceback.print_exc()
             print("Skipping alignment due to detection error.")
-            return track2_np, sr2
+            return 0
 
         # Calculate offset based on the first detected beat
         if len(track1_beats) > 0 and len(track2_beats) > 0:
@@ -290,36 +300,33 @@ def align_beats(track1_np: np.ndarray, sr1: int, track2_np: np.ndarray, sr2: int
             print(f"Aligning beats: T1 first beat={track1_first_beat_time:.3f}s, T2 first beat={track2_first_beat_time:.3f}s")
 
             # Calculate offset
-            time_offset_sec = track2_first_beat_time - track1_first_beat_time
+            time_offset_sec = track2_first_beat_time / guide_rate - track1_first_beat_time
             offset_samples = int(time_offset_sec * sr2)  # Use original sr2 for offset
             print(f"Calculated offset = {offset_samples} samples ({time_offset_sec:.3f} s for sr={sr2})")
 
-            # Apply offset to track2_np
-            if offset_samples > 0:  # T2 starts later -> Trim T2 start
-                offset_samples = abs(offset_samples)
-                print(f"Trimming start of Track 2 by {offset_samples} samples.")
-                if offset_samples < track2_np.shape[0]:
-                    track2_np = track2_np[offset_samples:]
-                else:
-                    print("Warning: Offset trim >= track length.")
-                    track2_np = np.zeros_like(track2_np[:1])
-            elif offset_samples < 0:  # T2 starts earlier -> Pad T2 start
-                offset_samples = abs(offset_samples)
-                print(f"Padding start of Track 2 by {offset_samples} samples.")
-                pad_width = ((offset_samples, 0),) + ((0, 0),) * (track2_np.ndim - 1)
-                track2_np = np.pad(track2_np, pad_width, mode='constant')
-        else:
-            print("Beat detection failed or found no beats, skipping alignment offset calculation.")
+            return -offset_samples
+    except Exception as error:
+        print(f"Beat alignment skipped: {error}")
+    return 0
 
-        print("Beat alignment finished.")
-        return track2_np, sr2
 
-    except Exception as e:
-        print(f"Error during align_beats function: {e}")
-        traceback.print_exc()
-        return track2_np, sr2
+def shift_audio(audio, samples):
+    if samples > 0:
+        return np.pad(audio, ((samples, 0),) + ((0, 0),) * (audio.ndim - 1))
+    if samples < 0:
+        return audio[-samples:] if -samples < len(audio) else np.zeros_like(audio[:1])
+    return audio
 
-# --- Replaced blend_tracks function to fix mono to stereo issue ---
+
+def align_beats(track1_np, sr1, track2_np, sr2, *, track2_guide=None, guide_rate=1.0):
+    offset = find_beat_shift(track1_np, sr1, track2_np, sr2, track2_guide=track2_guide, guide_rate=guide_rate)
+    return shift_audio(track2_np, offset) if track2_np is not None else None, sr2
+
+
+def apply_blend_effects(audio, sample_rate, board):
+    return board(audio.T, sample_rate).T if PEDALBOARD_AVAILABLE and board else audio
+
+
 def blend_tracks(track1_np, sr1, track1_vol, track1_effects_board,
                  track2_np, sr2, track2_vol, track2_effects_board,
                  output_path):
@@ -332,14 +339,8 @@ def blend_tracks(track1_np, sr1, track1_vol, track1_effects_board,
         if track1_np.dtype != np.float32: track1_np = track1_np.astype(np.float32)
         if track2_np.dtype != np.float32: track2_np = track2_np.astype(np.float32)
 
-        # --- Apply effects if available ---
-        if PEDALBOARD_AVAILABLE and track1_effects_board:
-            print("Applying effects to Track 1...")
-            # Pedalboard expects shape (samples, channels) or (samples,)
-            track1_np = track1_effects_board(track1_np, sr_target)
-        if PEDALBOARD_AVAILABLE and track2_effects_board:
-            print("Applying effects to Track 2...")
-            track2_np = track2_effects_board(track2_np, sr_target)
+        track1_np = apply_blend_effects(track1_np, sr_target, track1_effects_board)
+        track2_np = apply_blend_effects(track2_np, sr_target, track2_effects_board)
 
         # --- Apply volumes ---
         # Ensure volumes are floats to avoid potential type issues
@@ -654,13 +655,18 @@ def process_audio(
     instrumental_volume: float = 1.0, instrumental_low_gain: float = 0.0, instrumental_high_gain: float = 0.0, instrumental_reverb: float = 0.0,
     vocal_volume: float = 1.0, vocal_low_gain: float = 0.0, vocal_high_gain: float = 0.0, vocal_reverb: float = 0.0,
     trim_silence_enabled: bool = False,
-    progress=None
+    progress=None,
+    *,
+    stem_only: Optional[str] = None,
 ) -> dict:
     output = {
         "original_audio": audio_file, "processed_audio": None,
         "visualizations": {}, "processing_time": 0,
         "stem_files": {"vocals": None, "instrumental": None}, "error": None
     }
+    if model_name == "mdx_q" and model_name not in MODELS:
+        output["error"] = "The mdx_q model requires DiffQ. Choose another separation model."
+        return output
     start_time = time.time()
     sr = SAMPLE_RATE
 
@@ -674,19 +680,20 @@ def process_audio(
             except Exception as e:
                 print(f"Warning: Progress initialization failed: {e}")
 
-        temp_dir = tempfile.gettempdir()
-        base_name = os.path.basename(audio_file).replace(" ", "_")
-        stable_path = os.path.join(temp_dir, f"stemxtract_{base_name}")
-        shutil.copy(audio_file, stable_path)
-        print(f"Copied file to: {stable_path}")
-        if not os.path.exists(stable_path):
-            raise FileNotFoundError(f"Failed to copy file to: {stable_path}")
+        stable_path = audio_file
+        if stem_only is None:
+            base_name = os.path.basename(audio_file).replace(" ", "_")
+            stable_path = os.path.join(tempfile.gettempdir(), f"stemxtract_{base_name}")
+            shutil.copy(audio_file, stable_path)
+            print(f"Copied file to: {stable_path}")
+            if not os.path.exists(stable_path):
+                raise FileNotFoundError(f"Failed to copy file to: {stable_path}")
 
-        try:
-            os.chmod(stable_path, 0o666)
-            print(f"Set permissions for {stable_path}: {oct(os.stat(stable_path).st_mode)[-3:]}")
-        except (PermissionError, OSError) as e:
-            print(f"Warning: Could not set permissions on {stable_path}: {e}. Continuing.")
+            try:
+                os.chmod(stable_path, 0o666)
+                print(f"Set permissions for {stable_path}: {oct(os.stat(stable_path).st_mode)[-3:]}")
+            except (PermissionError, OSError) as e:
+                print(f"Warning: Could not set permissions on {stable_path}: {e}. Continuing.")
 
         available_backends = torchaudio.list_audio_backends()
         print(f"Available backends: {available_backends}")
@@ -741,6 +748,8 @@ def process_audio(
             waveform_input_for_sep = waveform
         else:
             raise ValueError(f"Unexpected waveform dimension: {waveform.dim()}")
+        if waveform_input_for_sep.shape[0] == 1:
+            waveform_input_for_sep = waveform_input_for_sep.repeat(2, 1)
 
         if progress is not None:
             try:
@@ -768,6 +777,14 @@ def process_audio(
             'other': estimates[2],
             'vocals': estimates[3]
         }
+        instrumental_tensor = None
+        if stem_only in (None, "instrumental"):
+            instrumental_tensor = source_tensors["drums"] + source_tensors["bass"] + source_tensors["other"]
+        if stem_only is not None:
+            selected = instrumental_tensor if stem_only == "instrumental" else source_tensors[stem_only]
+            output["selected_stem"] = (selected.cpu().permute(1, 0).numpy(), sr)
+            output["processing_time"] = time.time() - start_time
+            return output
 
         # Save vocals stem
         vocals_tensor = source_tensors.get("vocals")
@@ -807,17 +824,11 @@ def process_audio(
             output["stem_files"]["other"] = (other_np, sr, other_path)
             print(f"Saved other stem as WAV: {other_path}")
 
-        # Calculate and save instrumental stem
-        instrumental_tensor = None
-        if all(k in source_tensors for k in ['drums', 'bass', 'other']):
-            instrumental_tensor = source_tensors['drums'] + source_tensors['bass'] + source_tensors['other']
-            instrumental_np = instrumental_tensor.cpu().permute(1, 0).numpy()
-            instrumental_path = get_unique_filename("instrumental", OUTPUT_DIR, ext=".wav")
-            sf.write(instrumental_path, instrumental_np, sr, format="WAV")
-            output["stem_files"]["instrumental"] = (instrumental_np, sr, instrumental_path)
-            print(f"Saved instrumental stem as WAV: {instrumental_path}")
-        else:
-            print("Warning: Could not calculate instrumental stem.")
+        instrumental_np = instrumental_tensor.cpu().permute(1, 0).numpy()
+        instrumental_path = get_unique_filename("instrumental", OUTPUT_DIR, ext=".wav")
+        sf.write(instrumental_path, instrumental_np, sr, format="WAV")
+        output["stem_files"]["instrumental"] = (instrumental_np, sr, instrumental_path)
+        print(f"Saved instrumental stem as WAV: {instrumental_path}")
 
         if progress is not None:
             try:
@@ -942,6 +953,27 @@ def process_audio(
         output["processing_time"] = time.time() - start_time if 'start_time' in locals() else 0
         return output
 
+def load_blend_track(source, path, saved_stems, *, track_number, stem):
+    """Load the track to mix and, for separated songs, its full-song timing reference."""
+    if path and source == "Upload New Track" and stem:
+        print(f"Preparing Track {track_number} as {stem}...")
+        result = process_audio(path, task="remove_vocals" if stem == "instrumental" else "isolate_vocals",
+                               model_name=MODELS[0], stem_only=stem)
+        if result["error"]:
+            raise ValueError(f"Couldn't prepare Track {track_number}: {result['error']}")
+        audio, sr = result["selected_stem"]
+        guide, _ = librosa.load(path, sr=sr, mono=True)
+        return audio, sr, guide
+    if path:
+        audio, sr = librosa.load(path, sr=None, mono=False)
+        return audio.T, sr, None
+    saved = saved_stems.get(source)
+    if saved is not None:
+        audio, sr, _ = saved
+        return audio.copy(), sr, None
+    raise ValueError(f"Add audio for Track {track_number}.")
+
+
 # Gradio Interface Helper Functions
 def process_track(
     audio_file, task, model_name, apply_effects_chk,
@@ -1050,6 +1082,128 @@ def save_file_other(audio_data):
 def save_file_instrumental(audio_data):
     return save_file(audio_data, "instrumental")
 
+def _as_stereo(audio_data):
+    """Return an audio array as samples x stereo channels."""
+    audio = np.asarray(audio_data, dtype=np.float32)
+    if audio.ndim == 1:
+        return np.column_stack([audio, audio])
+    if audio.ndim == 2 and audio.shape[0] == 2 and audio.shape[1] > 2:
+        audio = audio.T
+    if audio.shape[1] == 1:
+        return np.repeat(audio, 2, axis=1)
+    return audio[:, :2]
+
+def render_stem_mix(vocals_data, drums_data, bass_data, other_data,
+                    vocals_volume, drums_volume, bass_volume, other_volume,
+                    vocals_mute, drums_mute, bass_mute, other_mute,
+                    vocals_solo, drums_solo, bass_solo, other_solo,
+                    vocals_pan, drums_pan, bass_pan, other_pan):
+    """Render a lightweight stereo mix from separated stem states."""
+    entries = [
+        ("vocals", vocals_data, vocals_volume, vocals_mute, vocals_solo, vocals_pan),
+        ("drums", drums_data, drums_volume, drums_mute, drums_solo, drums_pan),
+        ("bass", bass_data, bass_volume, bass_mute, bass_solo, bass_pan),
+        ("other", other_data, other_volume, other_mute, other_solo, other_pan),
+    ]
+    if not any(data for _, data, *_ in entries):
+        raise gr.Error("Process a track before using the stem mixer.")
+
+    solo_active = any(solo for _, data, _, mute, solo, _ in entries if data and not mute)
+    prepared = []
+    max_length = 0
+    sample_rate = SAMPLE_RATE
+    for name, data, volume, mute, solo, pan in entries:
+        if not data or mute or (solo_active and not solo):
+            continue
+        audio, sr, _ = data
+        stereo = _as_stereo(audio)
+        sample_rate = sr
+        max_length = max(max_length, len(stereo))
+        angle = (float(pan) + 1.0) * np.pi / 4.0
+        prepared.append((stereo, float(volume), np.cos(angle), np.sin(angle)))
+
+    if not prepared:
+        raise gr.Error("All stems are muted. Unmute at least one stem to render a mix.")
+
+    mix = np.zeros((max_length, 2), dtype=np.float32)
+    for stereo, volume, left_gain, right_gain in prepared:
+        padded = np.zeros_like(mix)
+        padded[:len(stereo)] = stereo
+        padded[:, 0] *= volume * left_gain
+        padded[:, 1] *= volume * right_gain
+        mix += padded
+    peak = np.max(np.abs(mix))
+    if peak > 0.98:
+        mix *= 0.98 / peak
+    output_path = get_unique_filename("stem_mix", OUTPUT_DIR, ext=".wav")
+    sf.write(output_path, mix, sample_rate, format="WAV")
+    return output_path, f"Rendered {len(prepared)} stem(s) · {len(mix) / sample_rate:.1f}s"
+
+def apply_mixer_preset(preset):
+    presets = {
+        "Balanced": ([1.0] * 4, [False] * 4, [False] * 4, [0.0] * 4),
+        "Instrumental": ([0.0, 1.0, 1.0, 1.0], [True, False, False, False], [False] * 4, [0.0] * 4),
+        "Acapella": ([1.0, 0.0, 0.0, 0.0], [False, True, True, True], [False] * 4, [0.0] * 4),
+        "Drum Focus": ([0.65, 1.4, 0.85, 0.8], [False] * 4, [False] * 4, [0.0, 0.0, 0.0, 0.0]),
+    }
+    volumes, mutes, solos, pans = presets.get(preset, presets["Balanced"])
+    return (*volumes, *mutes, *solos, *pans)
+
+def zip_stems(*stem_paths):
+    valid_paths = [path for path in stem_paths if path and os.path.exists(path)]
+    if not valid_paths:
+        raise gr.Error("Process a track before exporting stems.")
+    return export_audio(valid_paths, "WAV", OUTPUT_DIR, archive_name="stemxtract_stems")
+
+def export_session(audio_file, model_name, task, target_bpm, pitch_shift, trim_silence, speed_percent=0, *, tempo_mode=None):
+    session = {
+        "audio_file": audio_file, "model": model_name, "task": task,
+        "target_bpm": target_bpm, "pitch_shift": pitch_shift,
+        "trim_silence": trim_silence,
+        "speed_percent": speed_percent,
+    }
+    if tempo_mode:
+        session["tempo_mode"] = tempo_mode
+    path = get_unique_filename("stemxtract_session", OUTPUT_DIR, ext=".json")
+    with open(path, "w", encoding="utf-8") as session_file:
+        json.dump(session, session_file, indent=2)
+    return path
+
+def import_session(session_file, *, include_tempo_mode=False):
+    if not session_file:
+        raise gr.Error("Choose a StemXtract session file first.")
+    try:
+        with open(session_file, "r", encoding="utf-8") as source:
+            session = json.load(source)
+        settings = (session.get("audio_file"), session.get("model", MODELS[0]),
+                    session.get("task", "remove_vocals"), session.get("target_bpm", 120),
+                    session.get("pitch_shift", 0), session.get("trim_silence", False),
+                    session.get("speed_percent", 0))
+        if include_tempo_mode:
+            return (*settings, session.get("tempo_mode"))
+        return settings
+    except Exception as e:
+        raise gr.Error(f"Could not load session: {str(e)}")
+
+def process_batch(audio_files, model_name, task, progress=gr.Progress(track_tqdm=True)):
+    if not audio_files:
+        raise gr.Error("Choose at least one audio file for batch processing.")
+    output_paths = []
+    total = len(audio_files)
+    for index, audio_file in enumerate(audio_files):
+        progress(index / total, desc=f"Processing {index + 1} of {total}...")
+        if Path(audio_file).suffix.lower() in VIDEO_EXTENSIONS:
+            try:
+                audio_file = extract_video_audio(audio_file, OUTPUT_DIR)
+            except (OSError, RuntimeError, ValueError) as error:
+                gr.Warning(f"{Path(audio_file).name}: {error}")
+                continue
+        result = process_audio(audio_file=audio_file, task=task, model_name=model_name)
+        if result.get("processed_audio"):
+            output_paths.append(result["processed_audio"][2])
+    progress(1.0, desc="Batch complete")
+    return output_paths
+
 def download_from_youtube(url, progress=gr.Progress()):
     if not url:
         raise gr.Error("Please enter a YouTube URL!")
@@ -1064,6 +1218,12 @@ def download_from_youtube(url, progress=gr.Progress()):
                 'preferredcodec': 'wav',
                 'preferredquality': '192',
             }],
+            # YouTube returns "HTTP Error 403: Forbidden" for requests that don't
+            # present a browser-like User-Agent (bot detection). Sending one avoids
+            # intermittent download failures without needing cookies.
+            'http_headers': {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
             'quiet': True,
             'no_warnings': True,
         }
@@ -1078,85 +1238,165 @@ def download_from_youtube(url, progress=gr.Progress()):
         return filename
     except Exception as e:
         print(f"YouTube Download Error: {e}")
-        raise gr.Error(f"Download failed: {str(e)}")
+        error_text = str(e).lower()
+        if "video is not available" in error_text or "video is unavailable" in error_text:
+            gr.Warning(
+                "That YouTube video is unavailable, private, region-restricted, or was removed. "
+                "Try another public video or upload an audio file instead."
+            )
+        else:
+            gr.Warning(
+                "YouTube could not provide this audio. Try another public video, run Update "
+                "from the StemXtract menu, or upload an audio file instead."
+            )
+        return None
 
-# CSS Function (unchanged)
-def custom_css():
-    css = f"""
-    /* --- Adjusting title for Pinokio --- */
-    // #app-title h1 {{ color: white !important; text-align: center; font-size: 2.5rem !important; font-weight: 600; margin-bottom: 0.5rem; }}
-    /* Optional: Style the emoji span if needed, but often unnecessary with direct h1 styling */
-    /* #app-title h1 .music-note {{ ... }} */
-    // #app-subtitle {{ color: #e0e0e0 !important; text-align: center !important; font-size: 1.2rem !important; margin-bottom: 0.5rem; margin-top: 0.5rem; }}
-    // #app-credit {{ color: #bbbbbb !important; text-align: center !important; font-size: 0.9rem !important; margin-bottom: 1rem; font-style: italic; margin-top: 0.5rem; }}
-    #app-header-container {{
-        text-align: center !important; /* Center everything within the container */
-        margin-bottom: 1rem; /* Add some space below the header */
-    }}
-    #app-header-container h1 {{ /* Style the H1 (title) within the container */
-        color: white !important;
-        font-size: 2.5rem !important;
-        font-weight: 600;
-        margin-bottom: 0.5rem; /* Space below title */
-    }}
-    #app-header-container p:nth-of-type(1) {{ /* Style the first P (subtitle) */
-        color: #e0e0e0 !important;
-        font-size: 1.2rem !important;
-        margin-bottom: 0.5rem; /* Space below subtitle */
-        margin-top: 0; /* Reset top margin */
-    }}
-    #app-header-container p:nth-of-type(2) {{ /* Style the second P (credit) */
-        color: #bbbbbb !important;
-        font-size: 0.9rem !important;
-        font-style: italic;
-        margin-top: 0; /* Reset top margin */
-        margin-bottom: 1rem; /* Keep space below credit */
-    }}
-    .section-header {{ color: white !important; font-weight: 600 !important; background: linear-gradient(90deg, {PRIMARY_COLOR}, {SECONDARY_COLOR}); padding: 6px 8px !important; border-radius: 5px; font-size: 1.1rem !important; margin-bottom: 3px !important; }}
-    .results-header {{ color: white !important; font-weight: 600 !important; background: linear-gradient(90deg, {ACCENT_COLOR}, {SECONDARY_COLOR}); padding: 6px 8px !important; border-radius: 5px; font-size: 1.1rem !important; margin-bottom: 3px !important; }}
-    .effects-header {{ color: white !important; font-weight: 600 !important; background: linear-gradient(90deg, {SECONDARY_COLOR}, {PRIMARY_COLOR}); padding: 6px 8px !important; border-radius: 5px; font-size: 1.1rem !important; margin-bottom: 3px !important; }}
-    .mixer-header {{ color: white !important; font-weight: 600 !important; background: linear-gradient(90deg, {PRIMARY_COLOR}, {ACCENT_COLOR}); padding: 6px 8px !important; border-radius: 5px; font-size: 1.1rem !important; margin-bottom: 3px !important; }}
-    .blend-header {{ color: white !important; font-weight: 600 !important; background: linear-gradient(90deg, {ACCENT_COLOR}, {PRIMARY_COLOR}); padding: 6px 8px !important; border-radius: 5px; font-size: 1.1rem !important; margin-bottom: 3px !important; }}
-    .tab-header {{ font-weight: 700 !important; font-size: 1.1rem !important; color: white !important; background: #444444 !important; padding: 5px 10px !important; border-radius: 5px 5px 0 0 !important; }}
-    .gradio-container {{ background-color: #2a2a2a !important; padding: 8px !important; }}
-    .gr-button-primary {{ background: {PRIMARY_COLOR} !important; border-color: {PRIMARY_COLOR} !important; color: white !important; }}
-    .gr-button-secondary {{ background-color: {SECONDARY_COLOR} !important; border-color: {SECONDARY_COLOR} !important; color: white !important; }}
-    .gradio-accordion {{ background-color: #393939 !important; border: none !important; border-radius: 5px !important; margin-bottom: 5px !important; }}
-    .gradio-accordion > .label-wrap {{ background-color: #4a4a4a !important; border-radius: 5px !important; padding: 4px 6px !important;}}
-    .block-info {{ background-color: {DARK_COLOR} !important; border-radius: 5px !important; padding: 4px 8px !important; }}
-    .audio-upload-container label span {{ font-weight: bold !important; color: {ACCENT_COLOR} !important; font-size: 1.1rem !important;}}
-    .note-text {{ font-style: italic; color: #bbbbbb !important; font-size: 0.9rem !important; margin-bottom: 3px !important; }}
-    footer {{ display: none !important; }}
-    .gr-form {{ background-color: #333333 !important; border-radius: 6px !important; padding: 10px !important; margin: 3px 0 !important; border: none !important; box-shadow: none !important; }}
-    .gr-box {{ background-color: #333333 !important; border-radius: 6px !important; margin: 3px 0 !important; padding: 8px !important; border: none !important; box-shadow: none !important; }}
-    .gr-button {{ border-radius: 5px !important; font-weight: bold !important; padding: 6px 12px !important; }}
-    .gr-slider {{ margin-top: 3px !important; margin-bottom: 3px !important; }}
-    .gr-tabs {{ background-color: #2a2a2a !important; border-bottom: 2px solid #555555 !important; margin-bottom: 5px !important; padding: 0 !important; }}
-    .gr-tab {{ background-color: #2a2a2a !important; border: 1px solid #555555 !important; border-bottom: none !important; border-radius: 5px 5px 0 0 !important; margin-right: 3px !important; padding: 6px 12px !important; color: white !important; font-weight: 700 !important; font-size: 1.1rem !important; }}
-    .gr-tab-selected {{ background-color: #444444 !important; border-bottom: 2px solid #444444 !important; position: relative; top: 2px; }}
-    #stem-downloads {{ animation: highlight 2s ease-in-out; }}
-    @keyframes highlight {{ 0% {{ border: 2px solid {ACCENT_COLOR}; }} 50% {{ border: 2px solid transparent; }} 100% {{ border: 2px solid {ACCENT_COLOR}; }} }}
-    #reset-blending-button {{
-        background: linear-gradient(90deg, {ACCENT_COLOR}, {PRIMARY_COLOR}) !important;
-        color: white !important;
-        border: none !important;
-        padding: 6px 12px !important;
-        font-size: 1em !important;
-        font-weight: bold !important;
-        border-radius: 5px !important;
-        transition: background 0.3s ease !important;
-    }}
-    #reset-blending-button:hover {{
-        background: linear-gradient(90deg, {ACCENT_COLOR}, {SECONDARY_COLOR}) !important;
-    }}
-    """
-    return css
+def get_source_bpm(audio_file):
+    if not audio_file or not Path(audio_file).is_file():
+        return None
+    try:
+        audio, sr = librosa.load(audio_file, sr=None, mono=True)
+        detected_bpm = detect_tempo(audio, sr, name_for_log="Stretch preview")
+        if detected_bpm and np.isfinite(detected_bpm) and detected_bpm > 0:
+            return detected_bpm
+    except Exception as e:
+        print(f"Stretch tempo analysis error: {e}")
+    return None
 
-# Gradio UI Definition Function with Full Single-Page Layout
+
+def analyze_stretch_track(audio_file):
+    if not audio_file:
+        return "Add a song to detect its original BPM."
+    detected_bpm = get_source_bpm(audio_file)
+    if detected_bpm:
+        return f"Original tempo · **{detected_bpm:.1f} BPM**"
+    return "Original BPM unavailable. Use 0 to keep the original tempo."
+
+def stretch_single_track(audio_file, target_bpm, pitch_shift, trim_silence_enabled,
+                         progress=gr.Progress(track_tqdm=True), *, speed_percent=0):
+    """Stretch an audio file by speed or target BPM, preserving its channels."""
+    if not audio_file:
+        raise gr.Error("Add a song first.")
+
+    try:
+        progress(0.1, desc="Loading track...")
+        audio, sr = librosa.load(audio_file, sr=None, mono=False)
+        if audio.size == 0:
+            raise ValueError("The uploaded track is empty.")
+
+        progress(0.25, desc="Detecting tempo...")
+        detected_bpm = detect_tempo(librosa.to_mono(audio), sr, name_for_log="Stretch track")
+        if detected_bpm is not None and (not np.isfinite(detected_bpm) or detected_bpm <= 0):
+            detected_bpm = None
+        if speed_percent:
+            rate = float(speed_percent) / 100
+        elif target_bpm is None or float(target_bpm) == 0:
+            rate = 1.0
+        else:
+            if detected_bpm is None:
+                raise gr.Error("Original BPM could not be detected. Use 0 to keep the original tempo.")
+            rate = float(target_bpm) / detected_bpm
+        if not np.isfinite(rate) or rate <= 0:
+            raise gr.Error("Enter a positive tempo.")
+        if audio.shape[-1] / rate > max(audio.shape[-1], sr * 1800):
+            raise gr.Error("That target would make the edit longer than 30 minutes. Choose a higher BPM.")
+
+        stretched = audio
+        if rate != 1.0:
+            progress(0.45, desc="Time-stretching...")
+            stretched = librosa.effects.time_stretch(audio, rate=rate)
+
+        if pitch_shift:
+            progress(0.7, desc="Applying pitch shift...")
+            stretched = librosa.effects.pitch_shift(
+                stretched, sr=sr, n_steps=float(pitch_shift)
+            )
+
+        if trim_silence_enabled:
+            progress(0.85, desc="Trimming silence...")
+            stretched = trim_silence_gpu(torch.from_numpy(stretched), sr).numpy()
+
+        output_path = get_unique_filename("stretched", OUTPUT_DIR, ext=".wav")
+        sf.write(output_path, stretched.T, sr, format="WAV")
+        progress(1.0, desc="Stretch complete")
+        original_bpm = f"{detected_bpm:.1f} BPM" if detected_bpm else "Unavailable"
+        tempo_change = "Original tempo"
+        if detected_bpm:
+            tempo_change = f"{original_bpm} → {detected_bpm * rate:.1f} BPM"
+        elif rate != 1.0:
+            tempo_change = f"{rate:.0%} speed"
+        status = f"{tempo_change} · {audio.shape[-1] / sr:.1f}s → {stretched.shape[-1] / sr:.1f}s"
+        return output_path, original_bpm, status
+    except gr.Error:
+        raise
+    except Exception as e:
+        print(f"Single-track stretch error: {e}")
+        traceback.print_exc()
+        raise gr.Error(f"Stretching failed: {str(e)}")
+
+def operation_status(elem_id):
+    return gr.HTML('<div class="operation-feedback" role="status" aria-live="polite"></div>',
+                   elem_id=elem_id, container=False)
+
+
+def download_format():
+    return gr.Dropdown(AUDIO_FORMATS, value=DEFAULT_AUDIO_FORMAT, label="Format",
+                       scale=0, min_width=115, filterable=False)
+
+
+DOWNLOAD_AUDIO = """(file) => {
+    if (file?.url) {
+        const link = document.createElement("a");
+        link.href = file.url;
+        link.download = file.orig_name || "stemxtract-export";
+        document.body.append(link);
+        link.click();
+        link.remove();
+    }
+    return [];
+}"""
+
+
+def run_with_feedback(button, status, message, *, fn, inputs, outputs, api_name=None, trigger=None):
+    selector = json.dumps(f"#{status.elem_id} .operation-feedback")
+
+    def update_status(text):
+        return f"""() => {{
+            const status = document.querySelector({selector});
+            if (status) status.textContent = {json.dumps(text)};
+            return [];
+        }}"""
+
+    started = (trigger or button.click)(
+        fn=lambda: None, js=update_status(message), show_progress="hidden", queue=False, api_name=False,
+    )
+    job = started.success(
+        fn=fn, inputs=inputs, outputs=outputs, api_name=api_name,
+        show_progress="hidden", concurrency_id="studio-render",
+    )
+    job.then(fn=None, js=update_status(""), show_progress="hidden", queue=False, api_name=False)
+    return job
+
+
+def scroll_to_step(elem_id, *, close_editor=False):
+    before_scroll = "window.stemXtractVocalEditor?.close();" if close_editor else ""
+    return f"""() => {{
+        {before_scroll}
+        requestAnimationFrame(() => {{
+            const step = document.getElementById({json.dumps(elem_id)});
+            if (step?.getClientRects().length) {{
+                const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+                step.scrollIntoView({{ behavior: reducedMotion ? "instant" : "smooth", block: "nearest" }});
+            }}
+        }});
+        return [];
+    }}"""
+
+
 def create_interface():
-    with gr.Blocks(title="StemXtract") as app:
-        # State variables (Keep as is)
-        processed_audio_state = gr.State(None)
+    styles = Path(__file__).with_name("studio.css")
+    editor_js = Path(__file__).with_name("vocal_editor.js").read_text(encoding="utf-8")
+    with gr.Blocks(title="StemXtract", css_paths=styles, js=editor_js) as app:
         extracted_vocals_state = gr.State(None)
         extracted_instrumental_state = gr.State(None)
         extracted_drums_state = gr.State(None)
@@ -1164,45 +1404,271 @@ def create_interface():
         extracted_other_state = gr.State(None)
         processed_vocals_path = gr.State(None)
         processed_instrumental_path = gr.State(None)
-        final_output_audio = gr.State(None)
-        final_output_time = gr.State("")
+        tempo_original = gr.State(None)
+        tempo_edited = gr.State(None)
+        tempo_api_speed = gr.Number(label="Speed", value=75, visible=False)
+        vocal_edit_session = gr.State(None)
+        blend_source_choices = ["Upload New Track", "Use Processed Vocals", "Use Processed Instrumental"]
+        track1_source = gr.Radio(blend_source_choices, label="Track 1 source", value="Upload New Track", visible=False)
+        track2_source = gr.Radio(blend_source_choices, label="Track 2 source", value="Upload New Track", visible=False)
+        track1_use_as_is = gr.Checkbox(label="Use Track 1 as-is", value=False, visible=False)
+        track2_use_as_is = gr.Checkbox(label="Use Track 2 as-is", value=False, visible=False)
+        # Preserve the file outputs returned by the existing split and tempo API endpoints.
+        legacy_vocals_download = gr.DownloadButton("Download vocals", visible=False)
+        legacy_instrumental_download = gr.DownloadButton("Download instrumental", visible=False)
+        legacy_zip_download = gr.DownloadButton("Download all tracks (.zip)", visible=False)
+        legacy_tempo_download = gr.DownloadButton("Download edited track", visible=False)
 
-        # Wrap title/subtitle/credit in a Column and give IT an ID
-        with gr.Column(elem_id="app-header-container"): # New wrapping Column with ID
-             gr.Markdown("# 🎵 StemXtract") # Remove elem_id here
-             gr.Markdown("Split, Blend, Mix! Separate stems with AI, align tracks automatically, and create unique audio effortlessly") # Remove elem_id here
-             gr.Markdown("_Powered by Demucs, Gradio UI Built by TheAwakeOne_") # Remove elem_id here
-        
-        # How to Use Section (Accordion at the Top)
-        with gr.Accordion("How to Use", open=False):
-            gr.Markdown(
-                """
-                1. **Download from YouTube or Upload Audio**:
-                * In the "Download from YouTube" section, copy and paste a YouTube link and click "Download Audio".
-                * Or drag and drop / upload an audio file in the "Upload Audio" section.
-                * Supported formats: MP3, WAV, FLAC, AAC (max 50MB).
+        # Keep the existing mixer, session, and batch endpoints available to API clients.
+        mixer_presets = gr.Dropdown(
+            ["Balanced", "Instrumental", "Acapella", "Drum Focus"],
+            value="Balanced", label="Mix preset", visible=False,
+        )
+        mixer_stems = ("Vocals", "Drums", "Bass", "Other")
+        mixer_controls = [
+            *[gr.Slider(0, 2, value=1, step=.05, label=f"{stem} level", visible=False) for stem in mixer_stems],
+            *[gr.Checkbox(label="Mute", value=False, visible=False) for _ in mixer_stems],
+            *[gr.Checkbox(label="Solo", value=False, visible=False) for _ in mixer_stems],
+            *[gr.Slider(-1, 1, value=0, step=.05, label=f"{stem} pan", visible=False) for stem in mixer_stems],
+        ]
+        mixer_output = gr.Audio(label="Stereo mix", type="filepath", interactive=False,
+                                show_download_button=False, visible=False)
+        mixer_time = gr.Textbox(label="Render details", interactive=False, visible=False)
+        session_file_output = gr.File(label="Session file", interactive=False, visible=False)
+        session_import_file = gr.File(label="Import Session (.json)", type="filepath", visible=False)
+        batch_files = gr.File(label="Batch audio or video files", file_count="multiple",
+                              file_types=["audio", *VIDEO_EXTENSIONS], type="filepath", visible=False)
+        batch_output = gr.File(label="Batch outputs", file_count="multiple", type="filepath",
+                               interactive=False, visible=False)
 
-                2. **Process Audio**:
-                * In the "AI Stem Separation" section, select an AI model and task (e.g., "remove_vocals" to isolate the instrumental).
-                * Optionally adjust settings in the "Stem Effects" accordion.
-                * Click "Process Audio" to separate the stems.
+        meter_levels = (14, 18, 10, 25, 41, 61, 40, 24, 17, 33, 48, 74, 90,
+                        64, 39, 27, 20, 37, 56, 71, 52, 31, 19, 38, 59, 83,
+                        68, 48, 35, 23, 37, 54, 71, 49, 28, 16, 30, 46, 25, 12)
+        meter = "".join(f'<i style="--level:{level}%"></i>' for level in meter_levels)
+        gr.HTML(f"""
+            <header class="studio-masthead">
+                <div class="studio-lockup">
+                    <span class="studio-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <h1>Stem<span>X</span>tract</h1>
+                    <p>Split a song. Change its tempo.</p>
+                </div>
+                <div class="studio-signal" aria-hidden="true">{meter}</div>
+            </header>
+        """, container=False)
 
-                3. **Blend Tracks (Optional)**:
-                * In the "Track Blending" section, choose sources for Track 1 and Track 2 (e.g., upload a new track or use processed vocals or instrumental).
-                * Adjust volume and blending controls (e.g., match tempo, manual offset).
-                * Uncheck Match Track 1 Tempo if vocals or instrumental are too fast or too slow and set Manual Offset (best between 150-350).
-                * Best if isolated vocals are used in track 2 but it works either way.
-                * Optionally, apply effects in the "Track Effects" accordion.
-                * Click "Blend Tracks" to mix the tracks.
+        with gr.Row(elem_id="studio-deck"):
+            with gr.Column(scale=1, min_width=272, elem_id="source-deck"):
+                gr.Markdown("## Add a song", elem_classes=["deck-heading"])
+                audio_input = gr.Audio(
+                    sources=["upload"], type="filepath", label="Original audio",
+                    show_label=False, elem_id="source-audio", show_download_button=False,
+                )
+                gr.Markdown("MP3, WAV, FLAC, AAC", elem_classes=["source-formats"])
+                with gr.Accordion("Extract audio from video", open=False):
+                    video_upload = gr.File(label="Video file", file_types=list(VIDEO_EXTENSIONS), type="filepath")
+                    video_status = operation_status("video-extraction-status")
+                    extracted_video_audio = gr.State(None)
+                    with gr.Row(visible=False, elem_classes=["result-actions"]) as video_result:
+                        video_format = download_format()
+                        video_download = gr.Button("Download extracted audio")
+                    video_export_status = operation_status("video-export-status")
+                with gr.Accordion("Use a YouTube link", open=False):
+                    youtube_url = gr.Textbox(label="YouTube URL", placeholder="Paste a video link")
+                    yt_download_btn = gr.Button("Load audio")
 
-                4. **Listen and Download Stems**:
-                * In the "Final Output" section, listen to the processed or blended audio.
-                * In the "Separated Stems" section, play Drums, Bass, Other, Vocals, and Instrumental.
-                * Download links for all stems appear in the "Stem Downloads" section after processing.
+            with gr.Column(scale=2, min_width=320, elem_id="work-deck"):
+                with gr.Tabs(selected="split", elem_id="workflow-tabs"):
+                    with gr.Tab("Split song", id="split"):
+                        gr.Markdown("## Separate vocals and instruments", elem_classes=["deck-heading"])
+                        gr.Markdown("Get the vocals on their own, a backing track, or the individual parts.",
+                                    elem_classes=["deck-copy"])
+                        process_btn = gr.Button("Split song", variant="primary", size="lg")
+                        split_busy = operation_status("split-status")
+                        with gr.Accordion("Advanced settings", open=False):
+                            model_dropdown = gr.Dropdown(choices=MODELS, label="Separation model", value="htdemucs")
+                            task_dropdown = gr.Dropdown(
+                                choices=[("Instrumental", "remove_vocals"), ("Vocals only", "isolate_vocals"),
+                                         ("Custom stem mix", "mix_stems")],
+                                label="Custom render", value="remove_vocals",
+                            )
+                            trim_silence_chk = gr.Checkbox(label="Trim silence", value=False)
+                            # Stem Effects Section
+                            with gr.Accordion("Stem Effects", open=False) as stem_effects_accordion:
+                                gr.HTML('<div class="effects-header">Stem Effects</div>')
+                                gr.Markdown("Apply effects to the output of the AI separation process.", elem_classes=["note-text"])
+                                # Container for 'mix_stems' controls
+                                with gr.Group(visible=(task_dropdown.value == "mix_stems")) as mix_stems_controls:
+                                    gr.Markdown("#### Mix Stem Volumes", elem_classes=["note-text"])
+                                    drums_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Drums Volume")
+                                    bass_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Bass Volume")
+                                    other_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Other Volume")
+                                    vocals_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Vocals Volume")
+                                # Container for 'remove_vocals' (Instrumental) controls
+                                with gr.Group(visible=(task_dropdown.value == "remove_vocals")) as instrumental_effects_controls:
+                                    gr.Markdown("#### Instrumental Effects", elem_classes=["note-text"])
+                                    instrumental_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Volume")
+                                    instrumental_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain (dB)")
+                                    instrumental_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain (dB)")
+                                    instrumental_reverb = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount")
+                                # Container for 'isolate_vocals' controls
+                                with gr.Group(visible=(task_dropdown.value == "isolate_vocals")) as vocal_effects_controls:
+                                    gr.Markdown("#### Vocal Effects", elem_classes=["note-text"])
+                                    vocal_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Volume")
+                                    vocal_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain (dB)")
+                                    vocal_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain (dB)")
+                                    vocal_reverb = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount")
 
-                ---
-                ### Acknowledgements
+                        with gr.Column(visible=False, elem_id="split-results") as split_results:
+                            gr.Markdown("### Your tracks", elem_classes=["deck-heading"])
+                            with gr.Row(elem_classes=["result-actions"]):
+                                split_format = download_format()
+                                download_all_btn = gr.Button("Download all tracks (.zip)")
+                            split_export_status = operation_status("split-export-status")
+                            with gr.Row(elem_classes=["take-pair"]):
+                                with gr.Column(min_width=205, elem_classes=["studio-take", "vocal-take"]):
+                                    gr.Markdown("#### Vocals only")
+                                    out_vocals = gr.Audio(type="filepath", interactive=False, show_label=False,
+                                                           label="Vocals only", show_download_button=False)
+                                    download_vocals_btn = gr.Button("Download vocals", size="sm")
+                                with gr.Column(min_width=205, elem_classes=["studio-take", "instrumental-take"]):
+                                    gr.Markdown("#### Instrumental")
+                                    out_instrumental = gr.Audio(type="filepath", interactive=False, show_label=False,
+                                                                 label="Instrumental", show_download_button=False)
+                                    download_instrumental_btn = gr.Button("Download instrumental", size="sm")
+                            with gr.Accordion("Individual tracks", open=False):
+                                with gr.Row():
+                                    with gr.Column():
+                                        out_drums = gr.Audio(label="Drums", type="filepath", interactive=False,
+                                                             show_download_button=False)
+                                        download_drums_btn = gr.Button("Download drums", size="sm")
+                                    with gr.Column():
+                                        out_bass = gr.Audio(label="Bass", type="filepath", interactive=False,
+                                                            show_download_button=False)
+                                        download_bass_btn = gr.Button("Download bass", size="sm")
+                                    with gr.Column():
+                                        out_other = gr.Audio(label="Other instruments", type="filepath", interactive=False,
+                                                             show_download_button=False)
+                                        download_other_btn = gr.Button("Download other instruments", size="sm")
+                            with gr.Accordion("Custom render preview", open=False):
+                                final_audio_player = gr.Audio(label="Custom render", type="filepath", interactive=False,
+                                                              show_download_button=False)
+                                download_render_btn = gr.Button("Download custom render", size="sm")
+                                final_time_text = gr.Textbox(label="Processing time", interactive=False)
 
+                    with gr.Tab("Change tempo", id="tempo"):
+                        gr.Markdown("## Change the speed", elem_classes=["deck-heading"])
+                        gr.Markdown("Slow down or speed up a track and keep it in the same key.",
+                                    elem_classes=["deck-copy"])
+                        stretch_detected_bpm = gr.Markdown("Add a song to detect its original BPM.",
+                                                           elem_classes=["tempo-readout"])
+                        stretch_mode = gr.Radio(
+                            choices=[("BPM slider", "slider"), ("Exact BPM", "bpm")],
+                            value="slider", label="Tempo mode", elem_id="tempo-speeds",
+                        )
+                        stretch_bpm = gr.Slider(0, 200, value=0, step=1, label="Target BPM",
+                                                info="0 keeps the original tempo.")
+                        stretch_target_bpm = gr.Number(label="Target BPM", value=120, minimum=0,
+                                                       maximum=300, precision=1, visible=False)
+                        with gr.Accordion("Pitch and trimming", open=False):
+                            stretch_pitch_shift = gr.Slider(-12, 12, value=0, step=1, label="Change key (semitones)")
+                            stretch_trim_silence = gr.Checkbox(label="Trim silence", value=False)
+                        stretch_btn = gr.Button("Apply tempo", variant="primary", size="lg")
+                        tempo_busy = operation_status("tempo-status")
+                        with gr.Column(visible=False, elem_id="tempo-results") as tempo_results:
+                            stretch_status = gr.Markdown(elem_classes=["tempo-readout"])
+                            with gr.Row(elem_classes=["result-actions"]):
+                                tempo_ab = gr.Radio(["Original", "New tempo"], value="New tempo",
+                                                    label="Preview", elem_id="tempo-ab")
+                                tempo_format = download_format()
+                                tempo_download = gr.Button("Download edited track")
+                            tempo_export_status = operation_status("tempo-export-status")
+                            stretch_output = gr.Audio(label="Tempo preview", type="filepath", interactive=False,
+                                                     show_download_button=False)
+
+                    with gr.Tab("Blend two songs", id="blend"):
+                        with gr.Column(elem_id="blend-workspace"):
+                            with gr.Column(elem_id="blend-source-step"):
+                                gr.Markdown("## 1. Upload two tracks to mix", elem_classes=["deck-heading"])
+                                with gr.Row(elem_classes=["take-pair"]):
+                                    with gr.Column(min_width=205, elem_classes=["studio-take", "vocal-take"]):
+                                        gr.Markdown("#### Track 1 · Backing track")
+                                        gr.Markdown("We'll remove the vocals from this song.", elem_classes=["deck-copy"])
+                                        track1_upload = gr.Audio(sources=["upload"], type="filepath", label="Track 1",
+                                                                 show_label=False, show_download_button=False)
+                                    with gr.Column(min_width=205, elem_classes=["studio-take", "instrumental-take"]):
+                                        gr.Markdown("#### Track 2 · Vocals")
+                                        gr.Markdown("We'll isolate the vocals from this song.", elem_classes=["deck-copy"])
+                                        track2_upload = gr.Audio(sources=["upload"], type="filepath", label="Track 2",
+                                                                 show_label=False, show_download_button=False)
+
+                            with gr.Column(visible=False, elem_id="blend-controls-step") as blend_controls:
+                                gr.Markdown("## 2. Blend the tracks", elem_classes=["deck-heading"])
+                                gr.Markdown("StemXtract prepares both tracks and blends them. Tempo matching is on by default.",
+                                            elem_classes=["deck-copy"])
+                                blend_btn = gr.Button("Blend tracks", variant="primary", size="lg")
+                                blend_busy = operation_status("blend-status")
+                                with gr.Accordion("Blend settings", open=False):
+                                    with gr.Row():
+                                        track1_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Track 1 volume")
+                                        track2_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Track 2 volume")
+                                    match_tempo = gr.Checkbox(label="Match Track 1 tempo", value=True)
+                                    offset_ms = gr.Slider(-500, 500, value=0, step=10, label="Track 2 offset (ms)")
+                                    with gr.Accordion("Track Effects", open=False):
+                                        with gr.Row():
+                                            with gr.Column(scale=1):
+                                                gr.Markdown("#### Track 1 Effects", elem_classes=["note-text"])
+                                                track1_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain")
+                                                track1_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain")
+                                                track1_threshold = gr.Slider(-60.0, 0.0, value=-20.0, step=1, label="Comp Threshold")
+                                                track1_ratio = gr.Slider(1.0, 10.0, value=1.0, step=0.1, label="Comp Ratio")
+                                                track1_attack = gr.Slider(1.0, 100.0, value=5.0, step=1, label="Comp Attack (ms)")
+                                                track1_release = gr.Slider(10.0, 500.0, value=50.0, step=10, label="Comp Release (ms)")
+                                                track1_reverb_room = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Room")
+                                                track1_reverb_decay = gr.Slider(0.1, 10.0, value=1.0, step=0.1, label="Reverb Damping")
+                                                track1_reverb_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount")
+                                                track1_delay_time = gr.Slider(0.01, 2.0, value=0.25, step=0.01, label="Delay Time (s)")
+                                                track1_delay_feedback = gr.Slider(0.0, 0.9, value=0.3, step=0.01, label="Delay Feedback")
+                                                track1_delay_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Delay Amount")
+                                            with gr.Column(scale=1):
+                                                gr.Markdown("#### Track 2 Effects", elem_classes=["note-text"])
+                                                track2_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain")
+                                                track2_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain")
+                                                track2_threshold = gr.Slider(-60.0, 0.0, value=-20.0, step=1, label="Comp Threshold")
+                                                track2_ratio = gr.Slider(1.0, 10.0, value=1.0, step=0.1, label="Comp Ratio")
+                                                track2_attack = gr.Slider(1.0, 100.0, value=5.0, step=1, label="Comp Attack (ms)")
+                                                track2_release = gr.Slider(10.0, 500.0, value=50.0, step=10, label="Comp Release (ms)")
+                                                track2_reverb_room = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Room")
+                                                track2_reverb_decay = gr.Slider(0.1, 10.0, value=1.0, step=0.1, label="Reverb Damping")
+                                                track2_reverb_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount")
+                                                track2_delay_time = gr.Slider(0.01, 2.0, value=0.25, step=0.01, label="Delay Time (s)")
+                                                track2_delay_feedback = gr.Slider(0.0, 0.9, value=0.3, step=0.01, label="Delay Feedback")
+                                                track2_delay_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Delay Amount")
+                                reset_blend_button = gr.Button("Start over", size="sm", scale=0)
+                                blend_time = gr.Markdown(elem_classes=["deck-copy"])
+                            with gr.Column(visible=False, elem_id="blend-result-step") as blend_result:
+                                gr.Markdown("## 3. Listen to your blend", elem_classes=["deck-heading"])
+                                gr.HTML(VOCAL_EDITOR, elem_id="vocal-editor", container=False)
+                                with gr.Accordion("Automatic blend", open=True):
+                                    blend_output = gr.Audio(label="Automatic blend", type="filepath", interactive=False,
+                                                            show_download_button=False, elem_id="automatic-blend")
+                                    with gr.Row(elem_classes=["result-actions"]):
+                                        blend_format = download_format()
+                                        blend_download = gr.Button("Download automatic blend")
+                                    blend_export_status = operation_status("blend-export-status")
+                                editor_backing = gr.Audio(visible=False, interactive=False)
+                                editor_vocal = gr.Audio(visible=False, interactive=False)
+                                editor_info = gr.Textbox(visible=False)
+                                editor_request = gr.Textbox(elem_id="vocal-edit-request", show_label=False, container=False)
+                                editor_submit = gr.Button("Apply vocal edit", elem_id="vocal-edit-submit")
+                                editor_adjusted = gr.Audio(visible=False, interactive=False)
+                                editor_response = gr.Textbox(visible=False)
+                                editor_export_request = gr.Textbox(elem_id="vocal-export-request",
+                                                                  show_label=False, container=False)
+                                editor_export_submit = gr.Button("Download adjusted mix", elem_id="vocal-export-submit")
+                                editor_export_file = gr.File(visible=False)
+                                editor_export_response = gr.Textbox(visible=False)
+        with gr.Accordion("About Demucs", open=False, elem_id="studio-credits"):
+            gr.Markdown(r"""
                 This application utilizes the powerful Demucs library for music source separation. Please cite the relevant papers if you use results from this tool in your work (https://github.com/adefossez/demucs):
 
                 ```bibtex
@@ -1222,155 +1688,7 @@ def create_interface():
                 }
                 ```
                 Demucs is released under the MIT license.
-                """
-            ) # End gr.Markdown
-
-        # Main Layout: Three columns
-        with gr.Row():
-            # Left Column: Process Audio
-            with gr.Column(scale=1):
-                # YouTube Download Section
-                with gr.Group():
-                    gr.HTML('<div class="section-header">Download from YouTube</div>')
-                    youtube_url = gr.Textbox(label="YouTube URL", placeholder="Paste link here...")
-                    yt_download_btn = gr.Button("Download Audio", variant="secondary")
-                    yt_audio_output = gr.Audio(label="Downloaded Audio", type="filepath", interactive=False)
-
-                # Upload Audio Section
-                with gr.Group():
-                    gr.HTML('<div class="section-header">Upload Audio</div>')
-                    gr.Markdown("Drag & drop your audio file here or browse files.", elem_classes=["note-text"])
-                    audio_input = gr.Audio(type="filepath", label="Upload Audio File")
-                    gr.Markdown("Supported formats: MP3, WAV, FLAC, AAC. Max file size: 50MB", elem_classes=["note-text"])
-
-                # AI Stem Separation Section
-                with gr.Column(scale=1):
-                    with gr.Group():
-                        gr.HTML('<div class="section-header">AI Stem Separation</div>')
-                        gr.Markdown("Select a model, task, and output format for stem separation.", elem_classes=["note-text"])
-                        model_dropdown = gr.Dropdown(choices=MODELS, label="AI Model Selection", value="htdemucs")
-                        task_dropdown = gr.Dropdown(choices=["remove_vocals", "isolate_vocals", "mix_stems"], label="Task", value="remove_vocals")
-                        
-                        trim_silence_chk = gr.Checkbox(label="Trim Silence", value=False)
-                        gr.Markdown("Note: For blending, use WAV files or processed stems to avoid format issues.", elem_classes=["note-text"])
-
-                # Stem Effects Section
-                with gr.Accordion("Stem Effects", open=False) as stem_effects_accordion:
-                    gr.HTML('<div class="effects-header">Stem Effects</div>')
-                    gr.Markdown("Apply effects to the output of the AI separation process.", elem_classes=["note-text"])
-                    # Container for 'mix_stems' controls
-                    with gr.Group(visible=(task_dropdown.value == "mix_stems")) as mix_stems_controls:
-                        gr.Markdown("#### Mix Stem Volumes", elem_classes=["note-text"])
-                        drums_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Drums Volume")
-                        bass_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Bass Volume")
-                        other_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Other Volume")
-                        vocals_vol = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Vocals Volume")
-                    # Container for 'remove_vocals' (Instrumental) controls
-                    with gr.Group(visible=(task_dropdown.value == "remove_vocals")) as instrumental_effects_controls:
-                        gr.Markdown("#### Instrumental Effects", elem_classes=["note-text"])
-                        instrumental_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Volume")
-                        instrumental_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain (dB)")
-                        instrumental_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain (dB)")
-                        instrumental_reverb = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount")
-                    # Container for 'isolate_vocals' controls
-                    with gr.Group(visible=(task_dropdown.value == "isolate_vocals")) as vocal_effects_controls:
-                        gr.Markdown("#### Vocal Effects", elem_classes=["note-text"])
-                        vocal_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Volume")
-                        vocal_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain (dB)")
-                        vocal_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain (dB)")
-                        vocal_reverb = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount")
-
-                # Process Audio Button
-                process_btn = gr.Button("Process Audio", variant="primary", size="lg")
-
-            # Middle Column: Track Blending
-            with gr.Column(scale=1):
-                # Track Blending Setup Section
-                with gr.Group():
-                    gr.HTML('<div class="blend-header">Track Blending</div>')
-                    reset_blend_button = gr.Button("Reset Blending", variant="secondary", elem_id="reset-blending-button")
-                    with gr.Row():
-                        with gr.Column(scale=1):
-                            gr.Markdown("#### Track 1", elem_classes=["note-text"])
-                            track1_source = gr.Radio(["Upload New Track", "Use Processed Vocals", "Use Processed Instrumental"], label="Track 1 Source", value="Upload New Track", info="Choose the source for Track 1.")
-                            track1_upload = gr.Audio(type="filepath", label="Upload Track 1", visible=True)
-                            track1_placeholder = gr.Markdown("Using Processed Track", visible=False, elem_classes=["note-text"])
-                            track1_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Volume")
-                        with gr.Column(scale=1):
-                            gr.Markdown("#### Track 2", elem_classes=["note-text"])
-                            track2_source = gr.Radio(["Upload New Track", "Use Processed Vocals", "Use Processed Instrumental"], label="Track 2 Source", value="Upload New Track", info="Choose the source for Track 2.")
-                            track2_upload = gr.Audio(type="filepath", label="Upload Track 2", visible=True)
-                            track2_placeholder = gr.Markdown("Using Processed Track", visible=False, elem_classes=["note-text"])
-                            track2_volume = gr.Slider(0.0, 2.0, value=1.0, step=0.05, label="Volume")
-
-                    # Blending Controls Section
-                    with gr.Group():
-                        gr.HTML('<div class="blend-header">Blending Controls</div>')
-                        match_tempo = gr.Checkbox(label="Match Track 1 Tempo", value=True, info="Time-stretch T2 to match T1")
-                        offset_ms = gr.Slider(-500, 500, value=0, step=10, label="Manual Offset (ms)", info="Adjust T2 start relative to T1")
-                        blend_progress = gr.Progress(track_tqdm=True) # Ensure it's defined before use
-
-                    # --- Track Effects Accordion - Ensure sliders are defined HERE ---
-                    with gr.Accordion("Track Effects", open=False) as track_effects_accordion: # Renamed variable for clarity
-                        gr.HTML('<div class="effects-header">Track Effects</div>')
-                        with gr.Row():
-                            with gr.Column(scale=1):
-                                gr.Markdown("#### Track 1 Effects", elem_classes=["note-text"])
-                                track1_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain")
-                                track1_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain")
-                                track1_threshold = gr.Slider(-60.0, 0.0, value=-20.0, step=1, label="Comp Threshold") # DEFINED HERE
-                                track1_ratio = gr.Slider(1.0, 10.0, value=1.0, step=0.1, label="Comp Ratio") # DEFINED HERE
-                                track1_attack = gr.Slider(1.0, 100.0, value=5.0, step=1, label="Comp Attack (ms)") # DEFINED HERE
-                                track1_release = gr.Slider(10.0, 500.0, value=50.0, step=10, label="Comp Release (ms)") # DEFINED HERE
-                                track1_reverb_room = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Room") # DEFINED HERE
-                                track1_reverb_decay = gr.Slider(0.1, 10.0, value=1.0, step=0.1, label="Reverb Damping") # DEFINED HERE
-                                track1_reverb_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount") # DEFINED HERE
-                                track1_delay_time = gr.Slider(0.01, 2.0, value=0.25, step=0.01, label="Delay Time (s)") # DEFINED HERE
-                                track1_delay_feedback = gr.Slider(0.0, 0.9, value=0.3, step=0.01, label="Delay Feedback") # DEFINED HERE
-                                track1_delay_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Delay Amount") # DEFINED HERE
-                            with gr.Column(scale=1):
-                                gr.Markdown("#### Track 2 Effects", elem_classes=["note-text"])
-                                track2_low_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="Low Gain")
-                                track2_high_gain = gr.Slider(-12.0, 12.0, value=0.0, step=0.5, label="High Gain")
-                                track2_threshold = gr.Slider(-60.0, 0.0, value=-20.0, step=1, label="Comp Threshold") # DEFINED HERE
-                                track2_ratio = gr.Slider(1.0, 10.0, value=1.0, step=0.1, label="Comp Ratio") # DEFINED HERE
-                                track2_attack = gr.Slider(1.0, 100.0, value=5.0, step=1, label="Comp Attack (ms)") # DEFINED HERE
-                                track2_release = gr.Slider(10.0, 500.0, value=50.0, step=10, label="Comp Release (ms)") # DEFINED HERE
-                                track2_reverb_room = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Room") # DEFINED HERE
-                                track2_reverb_decay = gr.Slider(0.1, 10.0, value=1.0, step=0.1, label="Reverb Damping") # DEFINED HERE
-                                track2_reverb_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Reverb Amount") # DEFINED HERE
-                                track2_delay_time = gr.Slider(0.01, 2.0, value=0.25, step=0.01, label="Delay Time (s)") # DEFINED HERE
-                                track2_delay_feedback = gr.Slider(0.0, 0.9, value=0.3, step=0.01, label="Delay Feedback") # DEFINED HERE
-                                track2_delay_wetdry = gr.Slider(0.0, 1.0, value=0.0, step=0.01, label="Delay Amount") # DEFINED HERE
-
-                    # Blend Tracks Button
-                    blend_btn = gr.Button("Blend Tracks", variant="primary", size="lg")
-
-            # Right Column: Final Output
-            with gr.Column(scale=1):
-                with gr.Group():
-                    gr.HTML('<div class="results-header">Separated Stems</div>')
-                    with gr.Row():
-                        out_drums = gr.Audio(label="Drums", type="filepath", interactive=False)
-                        out_bass = gr.Audio(label="Bass", type="filepath", interactive=False)
-                    with gr.Row():
-                        out_other = gr.Audio(label="Other", type="filepath", interactive=False)
-                        out_vocals = gr.Audio(label="Vocals", type="filepath", interactive=False)
-
-                with gr.Group():
-                    gr.HTML('<div class="results-header">Final Output</div>')
-                    final_audio_player = gr.Audio(label="Final Output")
-                    final_time_text = gr.Textbox(label="Processing/Blending Time", interactive=False)
-                with gr.Group(elem_id="stem-downloads"):
-                    gr.HTML('<div class="results-header">Stem Downloads</div>')
-                    gr.Markdown("Download the separated stems from your last process.", elem_classes=["note-text"])
-                    with gr.Row():
-                        download_drums_btn = gr.Button("Download Drums", variant="secondary")
-                        download_bass_btn = gr.Button("Download Bass", variant="secondary")
-                    with gr.Row():
-                        download_other_btn = gr.Button("Download Other", variant="secondary")
-                        download_vocals_btn = gr.Button("Download Vocals", variant="secondary", interactive=False)
-                    download_instrumental_btn = gr.Button("Download Instrumental", variant="secondary", interactive=False)
+            """)
 
         # --- Event Handlers ---
         # (Define helper functions FIRST)
@@ -1380,24 +1698,135 @@ def create_interface():
             return { mix_stems_controls: gr.update(visible=is_mix), instrumental_effects_controls: gr.update(visible=is_instrumental), vocal_effects_controls: gr.update(visible=is_vocals), stem_effects_accordion: gr.update(visible=True) } #
 
 
-        # YouTube Download Event
         yt_download_btn.click(
             fn=download_from_youtube,
             inputs=[youtube_url],
-            outputs=[yt_audio_output]
+            outputs=[audio_input],
+            api_name="download_youtube",
         )
-        # When YouTube download finishes, populate the upload audio component
-        yt_audio_output.change(
-            fn=lambda x: x,
-            inputs=[yt_audio_output],
-            outputs=[audio_input]
+
+        def load_uploaded_video(video_file):
+            if video_file:
+                try:
+                    path = extract_video_audio(video_file, OUTPUT_DIR)
+                    return path, path, gr.update(visible=True)
+                except (OSError, RuntimeError, ValueError) as error:
+                    gr.Warning(str(error))
+            return gr.skip(), None, gr.update(visible=False)
+
+        run_with_feedback(
+            video_upload, video_status, "Extracting audio from video…",
+            fn=load_uploaded_video, inputs=[video_upload],
+            outputs=[audio_input, extracted_video_audio, video_result], api_name=False, trigger=video_upload.upload,
+        )
+        video_upload.clear(
+            fn=lambda: (None, gr.update(visible=False)),
+            outputs=[extracted_video_audio, video_result], queue=False, api_name=False,
+        )
+
+        stretch_mode.change(
+            fn=lambda mode: (gr.update(visible=mode == "slider"), gr.update(visible=mode == "bpm")),
+            inputs=stretch_mode,
+            outputs=[stretch_bpm, stretch_target_bpm],
+            queue=False, api_name=False,
+        )
+
+        def apply_tempo(audio_file, target_bpm, pitch_shift, trim_silence, speed_percent,
+                        progress=gr.Progress(track_tqdm=True)):
+            path, _, summary = stretch_single_track(
+                audio_file, target_bpm, pitch_shift, trim_silence, progress, speed_percent=speed_percent,
+            )
+            return (path, gr.update(value=path, interactive=True), summary, audio_file, path,
+                    gr.update(visible=True), "New tempo")
+
+        def apply_tempo_from_ui(audio_file, target_bpm, pitch_shift, trim_silence, slider_bpm, mode,
+                                progress=gr.Progress(track_tqdm=True)):
+            bpm = slider_bpm if mode == "slider" else target_bpm
+            return apply_tempo(audio_file, bpm, pitch_shift, trim_silence, 0, progress)
+
+        tempo_inputs = [audio_input, stretch_target_bpm, stretch_pitch_shift, stretch_trim_silence]
+        tempo_outputs = [stretch_output, legacy_tempo_download, stretch_status, tempo_original, tempo_edited,
+                         tempo_results, tempo_ab]
+        run_with_feedback(
+            stretch_btn, tempo_busy, "Applying tempo…",
+            fn=apply_tempo_from_ui,
+            inputs=[*tempo_inputs, stretch_bpm, stretch_mode],
+            outputs=tempo_outputs, api_name=False,
+        )
+        gr.on(
+            triggers=[], fn=apply_tempo, inputs=[*tempo_inputs, tempo_api_speed],
+            outputs=tempo_outputs, api_name="apply_tempo", concurrency_id="studio-render",
+        )
+        gr.on(
+            triggers=[],
+            fn=stretch_single_track,
+            inputs=tempo_inputs,
+            outputs=[stretch_output, stretch_detected_bpm, stretch_status],
+            api_name="stretch_single_track",
+            concurrency_id="studio-render",
+        )
+
+        tempo_ab.input(
+            fn=lambda take, original, edited: original if take == "Original" else edited,
+            inputs=[tempo_ab, tempo_original, tempo_edited],
+            outputs=stretch_output,
+            queue=False,
+        )
+
+        audio_input.change(
+            fn=analyze_stretch_track,
+            inputs=audio_input,
+            outputs=stretch_detected_bpm,
+            show_progress="hidden",
+        )
+
+        stem_states = [extracted_vocals_state, extracted_instrumental_state, extracted_drums_state,
+                       extracted_bass_state, extracted_other_state, processed_vocals_path, processed_instrumental_path]
+
+        def clear_song_results():
+            return (gr.update(visible=False),) * 2 + (None,) * (len(stem_states) + 2)
+
+        audio_input.change(
+            fn=clear_song_results,
+            outputs=[split_results, tempo_results, *stem_states, tempo_original, tempo_edited],
+            show_progress="hidden",
+            concurrency_id="studio-render",
+            api_name=False,
+        )
+
+        gr.on(
+            triggers=[], fn=apply_mixer_preset, inputs=[mixer_presets], outputs=mixer_controls,
+            api_name="apply_mixer_preset",
+        )
+        gr.on(
+            triggers=[], fn=render_stem_mix,
+            inputs=[extracted_vocals_state, extracted_drums_state, extracted_bass_state,
+                    extracted_other_state, *mixer_controls],
+            outputs=[mixer_output, mixer_time], api_name="render_stem_mix",
+            concurrency_id="studio-render",
+        )
+
+        session_settings = [audio_input, model_dropdown, task_dropdown, stretch_target_bpm,
+                            stretch_pitch_shift, stretch_trim_silence]
+
+        gr.on(
+            triggers=[], fn=export_session, inputs=[*session_settings, tempo_api_speed],
+            outputs=session_file_output, api_name="export_session",
+        )
+        gr.on(
+            triggers=[], fn=import_session, inputs=session_import_file,
+            outputs=[*session_settings, tempo_api_speed], api_name="import_session",
+        )
+        gr.on(
+            triggers=[], fn=process_batch, inputs=[batch_files, model_dropdown, task_dropdown],
+            outputs=[batch_output], api_name="process_batch", concurrency_id="studio-render",
         )
 
         def process_track_wrapper(
             audio_file, task, model_name, drums_vol, bass_vol, other_vol, vocals_vol,
             instrumental_volume, instrumental_low_gain, instrumental_high_gain, instrumental_reverb,
             vocal_volume, vocal_low_gain, vocal_high_gain, vocal_reverb, trim_silence_chk,
-            progress=gr.Progress(track_tqdm=True)
+            progress=gr.Progress(track_tqdm=True), *, legacy_downloads=True,
         ):
             if not audio_file:
                 raise gr.Error("Please upload an audio file!")
@@ -1423,7 +1852,6 @@ def create_interface():
             vocals_data = result.get("stem_files", {}).get("vocals")
             instrumental_data = result.get("stem_files", {}).get("instrumental")
             
-            # Extract paths
             drums_path = drums_data[2] if drums_data else None
             bass_path = bass_data[2] if bass_data else None
             other_path = other_data[2] if other_data else None
@@ -1431,86 +1859,32 @@ def create_interface():
             instrumental_path = instrumental_data[2] if instrumental_data else None
 
             audio_player_output = processed_data[2] if processed_data else None  # Use path
-            vocals_available = vocals_data is not None
-            instrumental_available = instrumental_data is not None
-            print(f"--- Processing Successful ---")
-            return (
+            state_values = (
                 audio_player_output, f"{result.get('processing_time', 0):.2f}s",
-                processed_data, vocals_data, instrumental_data,
+                vocals_data, instrumental_data,
                 drums_data, bass_data, other_data,
-                vocals_path,  # Use path
-                instrumental_path,
-                audio_player_output, f"{result.get('processing_time', 0):.2f}s",
-                gr.update(interactive=vocals_available),
-                gr.update(interactive=instrumental_available),
-                drums_path, bass_path, other_path, vocals_path
+                vocals_path, instrumental_path,
             )
-
-        def reset_blending_state(): return None, "", "Upload New Track", None, "Upload New Track", None #
-
-        # --- CORRECTED update_track_visibility_factory (Updates gr.Audio) ---
-        def update_track_visibility_factory(
-            controls_list, # List of effect sliders for this track
-            audio_component, # e.g., track1_upload (The component to update)
-            is_track1=True # Keep track identifier
-            ):
-            def update_track_visibility(track_source, vocals_state, instrumental_state, vocals_path, instrumental_path):
-                """Handles visibility and value of the main Audio component."""
-                # Determine availability
-                vocals_available = vocals_state is not None
-                instrumental_available = instrumental_state is not None
-
-                # Default update values
-                audio_update_dict = {"visible": True, "value": None, "label": f"Upload Track {1 if is_track1 else 2}", "interactive": True}
-                source_file_path = None # Path for value if using processed
-
-                # Logic based on selected source
-                if track_source == "Upload New Track":
-                    # Keep defaults: visible, interactive, no value
-                    pass
-                elif track_source == "Use Processed Vocals":
-                    if vocals_available and vocals_path:
-                        source_file_path = vocals_path
-                        audio_update_dict["value"] = source_file_path
-                        audio_update_dict["label"] = "Using Processed Vocals"
-                        audio_update_dict["interactive"] = False # Make non-interactive
-                    else:
-                        # Fallback if state/path missing
-                        track_source = "Upload New Track" # Reset source selection
-                        # Keep defaults (upload state)
-                        pass
-                elif track_source == "Use Processed Instrumental":
-                    if instrumental_available and instrumental_path:
-                        source_file_path = instrumental_path
-                        audio_update_dict["value"] = source_file_path
-                        audio_update_dict["label"] = "Using Processed Instrumental"
-                        audio_update_dict["interactive"] = False # Make non-interactive
-                    else:
-                        # Fallback if state/path missing
-                        track_source = "Upload New Track" # Reset source selection
-                        # Keep defaults (upload state)
-                        pass
-                else: # Should not happen, but fallback to upload
-                    track_source = "Upload New Track"
-
-                # Update radio choices based on availability
-                choices = ["Upload New Track"]
-                if vocals_available: choices.append("Use Processed Vocals")
-                if instrumental_available: choices.append("Use Processed Instrumental")
-                source_radio_update = gr.update(choices=choices, value=track_source)
-
-                # Prepare list of updates for return
-                # Order: audio_component, source_radio, effect_sliders...
-                final_updates = [
-                    gr.update(**audio_update_dict), # Update for the gr.Audio component
-                    source_radio_update # Update for the gr.Radio component
-                ]
-                # Add updates for effect sliders (just make them visible/interactive)
-                final_updates.extend([gr.update(visible=True, interactive=True) for _ in controls_list])
-
-                return tuple(final_updates) # Return as tuple
-
-            return update_track_visibility
+            previews = (
+                drums_path, bass_path, other_path, vocals_path, instrumental_path,
+                gr.update(visible=True),
+            )
+            print("--- Processing Successful ---")
+            if not legacy_downloads:
+                return (*state_values, *previews)
+            try:
+                archive = zip_stems(vocals_path, drums_path, bass_path, other_path, instrumental_path)
+            except OSError as error:
+                print(f"Could not prepare stem archive: {error}")
+                gr.Warning("The ZIP could not be prepared. You can still download individual tracks.")
+                archive = None
+            return (
+                *state_values,
+                gr.update(value=vocals_path, interactive=bool(vocals_path)),
+                gr.update(value=instrumental_path, interactive=bool(instrumental_path)),
+                gr.update(value=archive, interactive=bool(archive)),
+                *previews,
+            )
 
         # ---Blend_audio_helper function ---
         # --- Modify blend_audio_helper ---
@@ -1524,110 +1898,54 @@ def create_interface():
             track2_reverb_room, track2_reverb_decay, track2_reverb_wetdry,
             track2_delay_time, track2_delay_feedback, track2_delay_wetdry,
             match_tempo_chk, offset_ms,
-            processed_vocals_state, processed_instrumental_state
-            # --- REMOVE progress=None from this line ---
+            processed_vocals_state, processed_instrumental_state,
+            track1_use_as_is, track2_use_as_is, *, include_editor=False,
         ):
             print("\n--- Inside Core blend_audio Function ---")
             # --- REMOVE ALL 'if progress:' BLOCKS and 'progress.tqdm' LOOPS ---
             try:
                 start_time = time.time()
                 sr_for_processing = SAMPLE_RATE
-                track1_np, sr1 = None, None
-                track2_np, sr2 = None, None
                 blended_path_result, blended_audio_np, blended_sr = None, None, None
                 track1_board, track2_board = None, None
 
-                # --- Stage 1: Loading Track 1 ---
-                # (Keep only the core loading logic)
-                print("Loading Track 1...")
-                if track1_source == "Upload New Track":
-                    if not track1_upload: raise ValueError("Upload Track 1!")
-                    track1_np, sr1 = librosa.load(track1_upload, sr=None)
-                elif track1_source == "Use Processed Vocals":
-                    if not processed_vocals_state: raise ValueError("No processed vocals!")
-                    track1_np, sr1, _ = processed_vocals_state
-                elif track1_source == "Use Processed Instrumental":
-                    if not processed_instrumental_state: raise ValueError("No processed instrumental!")
-                    track1_np, sr1, _ = processed_instrumental_state
-                else: raise ValueError("Invalid Track 1 Source")
+                saved_stems = {"Use Processed Vocals": processed_vocals_state,
+                               "Use Processed Instrumental": processed_instrumental_state}
+                track1_np, sr1, track1_guide = load_blend_track(
+                    track1_source, track1_upload, saved_stems, track_number=1,
+                    stem=None if track1_use_as_is else "instrumental",
+                )
+                track2_np, sr2, track2_guide = load_blend_track(
+                    track2_source, track2_upload, saved_stems, track_number=2,
+                    stem=None if track2_use_as_is else "vocals",
+                )
 
-                # --- Stage 2: Loading Track 2 ---
-                # (Keep only the core loading logic)
-                print("Loading Track 2...")
-                if track2_source == "Upload New Track":
-                    if not track2_upload: raise ValueError("Upload Track 2!")
-                    track2_np, sr2 = librosa.load(track2_upload, sr=None)
-                elif track2_source == "Use Processed Vocals":
-                    if not processed_vocals_state: raise ValueError("No processed vocals!")
-                    track2_np, sr2, _ = processed_vocals_state
-                elif track2_source == "Use Processed Instrumental":
-                    if not processed_instrumental_state: raise ValueError("No processed instrumental!")
-                    track2_np, sr2, _ = processed_instrumental_state
-                else: raise ValueError("Invalid Track 2 Source")
+                if sr1 != sr_for_processing:
+                    track1_np = librosa.resample(track1_np, orig_sr=sr1, target_sr=sr_for_processing, axis=0)
+                    sr1 = sr_for_processing
+                if sr2 != sr_for_processing:
+                    track2_np = librosa.resample(track2_np, orig_sr=sr2, target_sr=sr_for_processing, axis=0)
+                    sr2 = sr_for_processing
 
-                if track1_np is None or track2_np is None: raise ValueError("Failed to load track data.")
-
-                # Resample
-                if sr1 != sr_for_processing: print(f"Resampling T1 {sr1}->{sr_for_processing}"); track1_np = librosa.resample(track1_np, orig_sr=sr1, target_sr=sr_for_processing, res_type='kaiser_fast'); sr1 = sr_for_processing
-                if sr2 != sr_for_processing: print(f"Resampling T2 {sr2}->{sr_for_processing}"); track2_np = librosa.resample(track2_np, orig_sr=sr2, target_sr=sr_for_processing, res_type='kaiser_fast'); sr2 = sr_for_processing
-                print(f"Track 1 shape after load/resample: {track1_np.shape}, sr={sr1}")
-                print(f"Track 2 shape after load/resample: {track2_np.shape}, sr={sr2}")
-
-                # --- Stage 3: Tempo Matching ---
+                # Full songs give a steadier timing reference than isolated vocals.
+                reference1 = track1_guide if track1_guide is not None else track1_np
+                reference2 = track2_guide if track2_guide is not None else track2_np
+                guide_rate = 1.0
                 if match_tempo_chk:
-                        print("Attempting tempo matching...")
-                        # Detect tempo directly from numpy arrays
-                        t1_tempo = detect_tempo(y=track1_np, sr=sr1, name_for_log="Track 1")
-                        t2_tempo = detect_tempo(y=track2_np, sr=sr2, name_for_log="Track 2")
+                    t1_tempo = detect_tempo(reference1, sr1, name_for_log="Track 1")
+                    t2_tempo = detect_tempo(reference2, sr2, name_for_log="Track 2")
+                    if t1_tempo and t2_tempo and abs(t1_tempo - t2_tempo) > 1.0:
+                        stretched, _ = time_stretch_audio(track2_np, sr2, t1_tempo, t2_tempo,
+                                                         name_for_log="Track 2")
+                        if stretched is not None and len(stretched):
+                            guide_rate = len(track2_np) / len(stretched) if track2_guide is not None else 1.0
+                            track2_np = stretched
 
-                        # Check if tempo detection was successful and tempos differ significantly
-                        if t1_tempo is not None and t2_tempo is not None and abs(t1_tempo - t2_tempo) > 1.0:
-                            print(f"Tempo mismatch found: T1={t1_tempo:.2f}, T2={t2_tempo:.2f}. Stretching T2...")
-
-                            # Perform time stretch directly on track 2's numpy array
-                            stretched_np, stretched_sr = time_stretch_audio(
-                                y=track2_np,
-                                sr=sr2,
-                                target_tempo=t1_tempo,
-                                original_tempo=t2_tempo,
-                                name_for_log="Track 2"
-                                # max_stretch_factor is handled inside the function now
-                            )
-
-                            if stretched_np is not None:
-                                print("Tempo stretch successful.")
-                                track2_np = stretched_np
-                                # Sample rate (sr2) should remain the same after librosa time_stretch
-                                # So no resampling needed here unless time_stretch function changes SR (unlikely)
-                                # sr2 = stretched_sr # This line is likely unnecessary
-                            else:
-                                print("Tempo stretch failed, using original Track 2.")
-                        elif t1_tempo is None or t2_tempo is None:
-                            print("Skipping tempo matching because tempo detection failed for one or both tracks.")
-                        else:
-                            print(f"Skipping tempo matching (Tempos close: T1={t1_tempo:.2f}, T2={t2_tempo:.2f})")
-                        print("--- TEMPO MATCHING SECTION COMPLETE ---")
-                else:
-                        print("Tempo matching disabled by checkbox.")
-
-                # --- Stage 4: Beat Alignment ---
-                # (Keep the core alignment logic, remove progress loops)
-                print("Aligning beats...")
-                track2_np, sr2 = align_beats(track1_np, sr1, track2_np, sr2)
-                print("--- BEAT ALIGNMENT SECTION COMPLETE ---")
-
-                # --- Stage 5: Offset & Effects ---
-                # (Keep the core offset/effects logic, remove progress loops)
-                print("Applying offset & effects...")
-                if offset_ms != 0:
-                    # (Keep offset logic)
-                    offset_samples = int((offset_ms / 1000.0) * sr2)
-                    if offset_samples > 0: pad_width = ((offset_samples, 0),) + ((0, 0),) * (track2_np.ndim - 1); track2_np = np.pad(track2_np, pad_width, mode='constant')
-                    elif offset_samples < 0:
-                        offset_samples = abs(offset_samples)
-                        if offset_samples < track2_np.shape[0]: track2_np = track2_np[offset_samples:]
-                        else: track2_np = np.zeros_like(track2_np[:1])
-                    print(f"Offset applied. New T2 shape: {track2_np.shape}")
+                beat_shift = find_beat_shift(reference1, sr1, track2_np, sr2,
+                                             track2_guide=track2_guide, guide_rate=guide_rate)
+                manual_shift = int(offset_ms / 1000 * sr2)
+                if not include_editor:
+                    track2_np = shift_audio(shift_audio(track2_np, beat_shift), manual_shift)
 
                 if PEDALBOARD_AVAILABLE:
                     # (Keep effect board preparation logic)
@@ -1645,6 +1963,15 @@ def create_interface():
                     print("Effects prepared (if any).")
                 else: print("Pedalboard not available, skipping effects.")
 
+                prepared = None
+                if include_editor:
+                    track1_np = apply_blend_effects(track1_np, sr1, track1_board)
+                    track2_np = apply_blend_effects(track2_np, sr2, track2_board)
+                    vocal_shift = beat_shift + manual_shift
+                    prepared = (track1_np, track2_np, sr2, vocal_shift)
+                    track1_board = track2_board = None
+                    track2_np = shift_audio(track2_np, vocal_shift)
+
                 # --- Stage 6: Blending Tracks ---
                 # (Keep the core blending logic, remove progress loops)
                 print("Blending tracks...")
@@ -1660,7 +1987,7 @@ def create_interface():
                 # --- Final Steps ---
                 processing_time = time.time() - start_time
                 print(f"Core blend_audio_helper finished in {processing_time:.2f}s")
-                return (blended_sr, blended_audio_np, blended_path_result), f"{processing_time:.2f} seconds"
+                return blended_path_result, f"{processing_time:.2f} seconds", prepared
 
             except Exception as e:
                 print(f"Error in blend_audio_helper: {e}")
@@ -1677,13 +2004,15 @@ def create_interface():
                         track2_delay_time, track2_delay_feedback, track2_delay_wetdry,
                         match_tempo_chk, offset_ms,
                         processed_vocals_state, processed_instrumental_state,
-                        processed_vocals_path, processed_instrumental_path
+                        processed_vocals_path, processed_instrumental_path,
+                        track1_use_as_is=True, track2_use_as_is=True,
+                        *, include_editor=False,
                         ): # <--- Colon ensures correct syntax
             # --- Code indented correctly below ---
             print("\n--- Inside blend_audio Function ---")
             try:
                 # Call the helper function which now does all the main work
-                (blended_sr, blended_audio_np, blended_path_result), processing_time_str = blend_audio_helper(
+                blended_path_result, processing_time_str, prepared = blend_audio_helper(
                     track1_source, track1_upload, track1_vol, track1_low_gain, track1_high_gain,
                     track1_threshold, track1_ratio, track1_attack, track1_release, track1_reverb_room, track1_reverb_decay, track1_reverb_wetdry,
                     track1_delay_time, track1_delay_feedback, track1_delay_wetdry,
@@ -1692,15 +2021,14 @@ def create_interface():
                     track2_reverb_room, track2_reverb_decay, track2_reverb_wetdry,
                     track2_delay_time, track2_delay_feedback, track2_delay_wetdry,
                     match_tempo_chk, offset_ms,
-                    processed_vocals_state, processed_instrumental_state
-                    # No progress argument is passed to the helper
+                    processed_vocals_state, processed_instrumental_state,
+                    track1_use_as_is, track2_use_as_is, include_editor=include_editor,
                 )
 
-                # Directly return the results from the helper function
-                # The helper returns (tuple(sr, np, path), time_str)
                 if blended_path_result and os.path.exists(blended_path_result):
                     print(f"Blend successful. Returning path: {blended_path_result}, time: {processing_time_str}")
-                    # Return path for audio player, time string for textbox
+                    if include_editor:
+                        return (blended_path_result, processing_time_str, *make_edit_session(*prepared))
                     return blended_path_result, processing_time_str
                 else:
                     # This case means the helper failed to produce the file path
@@ -1712,7 +2040,8 @@ def create_interface():
                 print(f"Error caught in blend_audio: {e}")
                 traceback.print_exc()
                 error_message = f"Error: {str(e)}"
-                # Return None for the audio player path, and the error message for the time textbox
+                if include_editor:
+                    return None, error_message, None, None, None, ""
                 return None, error_message
             
         # --- Event Listener Connections ---
@@ -1720,91 +2049,204 @@ def create_interface():
         # Task dropdown visibility control
         task_dropdown.change( fn=update_stem_effects_visibility, inputs=[task_dropdown], outputs=[mix_stems_controls, instrumental_effects_controls, vocal_effects_controls, stem_effects_accordion] )
 
-        # Process button click
-        process_btn.click(
-            fn=process_track_wrapper,
-            inputs=[
-                audio_input, task_dropdown, model_dropdown,
-                drums_vol, bass_vol, other_vol, vocals_vol,
-                instrumental_volume, instrumental_low_gain, instrumental_high_gain, instrumental_reverb,
-                vocal_volume, vocal_low_gain, vocal_high_gain, vocal_reverb,
-                trim_silence_chk
-            ],
-            outputs=[
-                final_audio_player, final_time_text, processed_audio_state,
-                extracted_vocals_state, extracted_instrumental_state,
-                extracted_drums_state, extracted_bass_state, extracted_other_state,
-                processed_vocals_path, processed_instrumental_path,
-                final_output_audio, final_output_time,
-                download_vocals_btn, download_instrumental_btn,
-                out_drums, out_bass, out_other, out_vocals
-            ]
+        split_inputs = [
+            audio_input, task_dropdown, model_dropdown,
+            drums_vol, bass_vol, other_vol, vocals_vol,
+            instrumental_volume, instrumental_low_gain, instrumental_high_gain, instrumental_reverb,
+            vocal_volume, vocal_low_gain, vocal_high_gain, vocal_reverb, trim_silence_chk,
+        ]
+        split_state_outputs = [final_audio_player, final_time_text, *stem_states]
+        split_preview_outputs = [out_drums, out_bass, out_other, out_vocals, out_instrumental, split_results]
+
+        def split_from_ui(*args, progress=gr.Progress(track_tqdm=True)):
+            return process_track_wrapper(*args, progress=progress, legacy_downloads=False)
+
+        run_with_feedback(
+            process_btn, split_busy, "Splitting vocals and instruments…",
+            fn=split_from_ui, inputs=split_inputs, outputs=[*split_state_outputs, *split_preview_outputs],
+            api_name=False,
+        )
+        gr.on(
+            triggers=[], fn=process_track_wrapper, inputs=split_inputs,
+            outputs=[*split_state_outputs, legacy_vocals_download, legacy_instrumental_download,
+                     legacy_zip_download, *split_preview_outputs],
+            api_name="process_track_wrapper", concurrency_id="studio-render",
         )
 
-        # Reset button click
-        reset_blend_button.click( fn=reset_blending_state, inputs=None, outputs=[final_audio_player, final_time_text, track1_source, track1_upload, track2_source, track2_upload] )
+        def wire_audio_download(button, picker, status, *sources, archive_name=None):
+            exported_file = gr.File(visible=False)
 
-        # Define track control lists
-        track1_controls_list = [ track1_volume, track1_low_gain, track1_high_gain, track1_threshold, track1_ratio, track1_attack, track1_release, track1_reverb_room, track1_reverb_decay, track1_reverb_wetdry, track1_delay_time, track1_delay_feedback, track1_delay_wetdry ]
-        track2_controls_list = [ track2_volume, track2_low_gain, track2_high_gain, track2_threshold, track2_ratio, track2_attack, track2_release, # Included track2_release here
-                                  track2_reverb_room, track2_reverb_decay, track2_reverb_wetdry, track2_delay_time, track2_delay_feedback, track2_delay_wetdry ]
+            def prepare_download(audio_format, *paths):
+                if len(paths) == 1 and isinstance(paths[0], list):
+                    paths = paths[0]
+                try:
+                    return export_audio(paths, audio_format, OUTPUT_DIR, archive_name=archive_name)
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise gr.Error(str(error)) from error
 
-        # --- CORRECTED .change() calls (No Plot/Placeholder outputs) ---
-        track1_source.change(
-            fn=update_track_visibility_factory( # Pass only audio component
-                track1_controls_list, track1_upload, is_track1=True
-            ),
-            inputs=[track1_source, extracted_vocals_state, extracted_instrumental_state, processed_vocals_path, processed_instrumental_path],
-            outputs=[ # Order must match return tuple: audio_comp, source_radio, sliders...
-                track1_upload, # The gr.Audio component to update
-                track1_source, # The gr.Radio component
-            ] + track1_controls_list # Append effect sliders
-        )
-        track2_source.change(
-            fn=update_track_visibility_factory( # Pass only audio component
-                track2_controls_list, track2_upload, is_track1=False
-            ),
-            inputs=[track2_source, extracted_vocals_state, extracted_instrumental_state, processed_vocals_path, processed_instrumental_path],
-            outputs=[ # Order must match return tuple
-                track2_upload, # The gr.Audio component
-                track2_source, # The gr.Radio component
-            ] + track2_controls_list # Append effect sliders
+            job = run_with_feedback(
+                button, status, "Preparing download…", fn=prepare_download,
+                inputs=[picker, *sources], outputs=exported_file, api_name=False,
+            )
+            job.success(fn=None, inputs=exported_file, js=DOWNLOAD_AUDIO, queue=False, api_name=False)
+
+        for button, audio in (
+            (download_vocals_btn, out_vocals), (download_instrumental_btn, out_instrumental),
+            (download_drums_btn, out_drums), (download_bass_btn, out_bass),
+            (download_other_btn, out_other), (download_render_btn, final_audio_player),
+        ):
+            wire_audio_download(button, split_format, split_export_status, audio)
+        wire_audio_download(download_all_btn, split_format, split_export_status,
+                            out_vocals, out_drums, out_bass, out_other, out_instrumental,
+                            archive_name="stemxtract_stems")
+        wire_audio_download(tempo_download, tempo_format, tempo_export_status, tempo_edited)
+        wire_audio_download(video_download, video_format, video_export_status, extracted_video_audio)
+        wire_audio_download(blend_download, blend_format, blend_export_status, blend_output)
+
+        reset_blend_button.click(
+            fn=lambda: (None, None),
+            outputs=[track1_upload, track2_upload],
+            queue=False, show_progress="hidden", api_name=False,
+        ).then(fn=None, js=scroll_to_step("blend-source-step"), queue=False, api_name=False)
+
+        gr.on(
+            triggers=[track1_upload.change, track2_upload.change],
+            fn=lambda first, second: (gr.update(visible=bool(first and second)),
+                                      gr.update(visible=False), None, "", None, None, None, ""),
+            inputs=[track1_upload, track2_upload],
+            outputs=[blend_controls, blend_result, blend_output, blend_time, vocal_edit_session,
+                     editor_backing, editor_vocal, editor_info],
+            show_progress="hidden", concurrency_id="studio-render", api_name=False,
+        ).success(
+            fn=None,
+            js=scroll_to_step("blend-controls-step", close_editor=True),
+            queue=False, api_name=False,
         )
 
-        # Blend button click (ensure inputs list length matches wrapper expectation = 35)
-        blend_btn.click(
-            fn=blend_audio,
-            inputs=[
-                track1_source, track1_upload, track1_volume, track1_low_gain, track1_high_gain,
-                track1_threshold, track1_ratio, track1_attack, track1_release, track1_reverb_room, track1_reverb_decay, track1_reverb_wetdry,
-                track1_delay_time, track1_delay_feedback, track1_delay_wetdry,
-                track2_source, track2_upload, track2_volume, track2_low_gain, track2_high_gain,
-                track2_threshold, track2_ratio, track2_attack, track2_release, # Included track2_release
-                track2_reverb_room, track2_reverb_decay, track2_reverb_wetdry,
-                track2_delay_time, track2_delay_feedback, track2_delay_wetdry,
-                match_tempo, offset_ms,
-                extracted_vocals_state, extracted_instrumental_state,
-                processed_vocals_path, processed_instrumental_path,
-            ],
-            outputs=[final_audio_player, final_time_text],
-            
+        track1_inputs = [
+            track1_upload, track1_volume, track1_low_gain, track1_high_gain,
+            track1_threshold, track1_ratio, track1_attack, track1_release, track1_reverb_room, track1_reverb_decay, track1_reverb_wetdry,
+            track1_delay_time, track1_delay_feedback, track1_delay_wetdry,
+        ]
+        track2_inputs = [
+            track2_upload, track2_volume, track2_low_gain, track2_high_gain,
+            track2_threshold, track2_ratio, track2_attack, track2_release,
+            track2_reverb_room, track2_reverb_decay, track2_reverb_wetdry,
+            track2_delay_time, track2_delay_feedback, track2_delay_wetdry,
+        ]
+        blend_settings_inputs = [
+            match_tempo, offset_ms,
+            extracted_vocals_state, extracted_instrumental_state,
+            processed_vocals_path, processed_instrumental_path,
+        ]
+        blend_inputs = [track1_source, *track1_inputs, track2_source, *track2_inputs, *blend_settings_inputs]
+
+        def blend_with_editor(*args):
+            track2_start = len(track1_inputs)
+            settings_start = track2_start + len(track2_inputs)
+            return blend_audio(
+                "Upload New Track", *args[:track2_start],
+                "Upload New Track", *args[track2_start:settings_start],
+                *args[settings_start:],
+                track1_use_as_is=False, track2_use_as_is=False, include_editor=True,
+            )
+
+        gr.on(
+            triggers=[], fn=blend_audio, inputs=blend_inputs, outputs=[blend_output, blend_time],
+            api_name="blend_audio", concurrency_id="studio-render",
+        )
+        gr.on(
+            triggers=[], fn=blend_audio, inputs=[*blend_inputs, track1_use_as_is, track2_use_as_is],
+            outputs=[blend_output, blend_time], api_name="blend_uploaded_songs", concurrency_id="studio-render",
+        )
+        blend_job = run_with_feedback(
+            blend_btn, blend_busy, "Preparing audio and blending…",
+            fn=blend_with_editor, inputs=[*track1_inputs, *track2_inputs, *blend_settings_inputs],
+            outputs=[blend_output, blend_time, vocal_edit_session, editor_backing, editor_vocal, editor_info],
+            api_name=False,
+        )
+        blend_job.success(
+            fn=lambda output: gr.update(visible=bool(output)),
+            inputs=blend_output, outputs=blend_result,
+            queue=False, show_progress="hidden", api_name=False,
+        ).success(
+            fn=None,
+            inputs=[editor_backing, editor_vocal, editor_info],
+            js="""(backing, vocal, info) => {
+                if (info) {
+                    window.stemXtractVocalEditor?.open(backing, vocal, info);
+                    const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+                    requestAnimationFrame(() => document.getElementById("blend-result-step")
+                        ?.scrollIntoView({ behavior, block: "nearest" }));
+                } else window.stemXtractVocalEditor?.close();
+                return [];
+            }""",
+            queue=False, api_name=False,
+        )
+        editor_submit.click(
+            fn=transform_preview, inputs=[editor_request, vocal_edit_session],
+            outputs=[editor_adjusted, editor_response, vocal_edit_session],
+            show_progress="hidden", concurrency_id="studio-render", api_name=False,
+        ).success(
+            fn=None, inputs=[editor_adjusted, editor_response],
+            js="(audio, info) => { window.stemXtractVocalEditor?.transformed(audio, info); return []; }",
+            queue=False, api_name=False,
         )
 
-        # Download buttons
-        download_vocals_btn.click(
-            fn=save_file_vocals, inputs=[extracted_vocals_state], outputs=[gr.File(label="Download Vocals")]
-        )
-        download_instrumental_btn.click(
-            fn=save_file_instrumental, inputs=[extracted_instrumental_state], outputs=[gr.File(label="Download Instrumental")]
-        )
-        download_drums_btn.click(
-            fn=save_file_drums, inputs=[extracted_drums_state], outputs=[gr.File(label="Download Drums")]
-        )
-        download_bass_btn.click(
-            fn=save_file_bass, inputs=[extracted_bass_state], outputs=[gr.File(label="Download Bass")]
-        )
-        download_other_btn.click(
-            fn=save_file_other, inputs=[extracted_other_state], outputs=[gr.File(label="Download Other")]
+        def render_adjusted_mix(request, session):
+            response = {}
+            try:
+                payload = json.loads(request)
+                if not isinstance(payload, dict):
+                    raise ValueError("The export request could not be read.")
+                action = payload.get("action", "download")
+                response = {"session": payload.get("session"), "request": payload.get("request"), "action": action}
+                if session is None or response["session"] != session.uid:
+                    raise ValueError("Blend the tracks again to use this mix.")
+                if payload["key"] != session.key:
+                    raise ValueError("Apply the vocal key change first.")
+                if action not in ("preview", "download"):
+                    raise ValueError("Choose to preview or download the mix.")
+
+                rate = session.sample_rate
+                vocal = session.adjusted_vocal if session.adjusted_vocal is not None else session.vocal
+                shift = float(payload["shift"])
+                gain = float(payload["level"])
+                backing_gain = float(payload.get("backing_level", 1))
+                duration = max(len(session.backing), len(session.vocal), session.offset + len(session.vocal)) / rate
+                if not (-duration <= shift <= duration and 0 <= gain <= 2 and 0 <= backing_gain <= 2):
+                    raise ValueError("Choose valid track levels and vocal shift.")
+
+                offset = session.offset + round(shift * rate)
+                settings = (offset, gain, backing_gain, session.key)
+                with tempfile.TemporaryDirectory(dir=OUTPUT_DIR) as scratch:
+                    wav = Path(scratch) / "adjusted.wav"
+                    if session.export_settings == settings and session.export_wav is not None:
+                        wav.write_bytes(session.export_wav)
+                    else:
+                        path, _, _ = blend_tracks(
+                            track1_np=session.backing.copy(), sr1=rate, track1_vol=backing_gain, track1_effects_board=None,
+                            track2_np=shift_audio(vocal.copy(), offset),
+                            sr2=rate, track2_vol=gain, track2_effects_board=None, output_path=str(wav),
+                        )
+                        if not path:
+                            raise RuntimeError("Could not prepare the adjusted mix.")
+                        session = replace(session, export_settings=settings, export_wav=wav.read_bytes())
+                    audio_format = "WAV" if action == "preview" else payload["format"]
+                    exported = export_audio([wav], audio_format, OUTPUT_DIR, filename="stemxtract-adjusted-blend")
+                return exported, json.dumps(response), session
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError, OverflowError) as error:
+                response["error"] = str(error)
+                return None, json.dumps(response), session
+
+        editor_export_submit.click(
+            fn=render_adjusted_mix, inputs=[editor_export_request, vocal_edit_session],
+            outputs=[editor_export_file, editor_export_response, vocal_edit_session],
+            show_progress="hidden", concurrency_id="studio-render", api_name=False,
+        ).success(
+            fn=None, inputs=[editor_export_file, editor_export_response],
+            js=f"(file, info) => {{ window.stemXtractVocalEditor?.exported(file, info, {DOWNLOAD_AUDIO}); return []; }}",
+            queue=False, api_name=False,
         )
 
         # Return the app instance
@@ -1822,4 +2264,4 @@ if __name__ == "__main__":
     print("Launching Gradio interface...") #
     # Consider adding share=False explicitly if not needed
 
-    app_instance.launch()
+    app_instance.launch(app_kwargs=upload_app_kwargs())

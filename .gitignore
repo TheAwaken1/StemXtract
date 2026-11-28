@@ -16,6 +16,9 @@ __pycache__/
 # Gradio cache/temp files
 .gradio/
 
+# User-generated audio and session exports.
+/output/
+
 # Compiled Python files
 *.so
 *.dylib
