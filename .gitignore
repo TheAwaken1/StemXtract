@@ -16,6 +16,13 @@ __pycache__/
 # Gradio cache/temp files
 .gradio/
 
+# Pinokio clones the application from the main branch during installation.
+/app/
+
+# Local tutorial recordings and exports.
+/NewStemXtract-HowToVideo.mp4
+/StemXtract-QuickStart.mp4
+
 # Compiled Python files
 *.so
 *.dylib

@@ -14,7 +14,19 @@ module.exports = {
         "message": "git clone -b main https://github.com/TheAwaken1/StemXtract.git app"
       }
     },
-    // Step 3: Install PyTorch and related packages (includes venv creation)
+    // Step 3: Create the venv with a supported Python version. yt-dlp 2026.10.26+
+    // requires Python 3.11, so relying on Pinokio's older default can leave the
+    // downloader permanently stuck on an obsolete release.
+    {
+      "method": "shell.run",
+      "params": {
+        "venv": "env",
+        "venv_python": "3.11",
+        "path": "app",
+        "message": "python --version"
+      }
+    },
+    // Step 4: Install PyTorch and related packages
     {
       "method": "script.start",
       "params": {
@@ -28,7 +40,7 @@ module.exports = {
         }
       }
     },
-    // Step 4: Install core Python dependencies
+    // Step 5: Install core Python dependencies
     {
       "method": "shell.run",
       "params": {
@@ -41,12 +53,13 @@ module.exports = {
         ]
       }
     },
-    // Step 5: Install additional Python dependencies
+    // Step 6: Install additional Python dependencies
     {
       "method": "shell.run",
       "params": {
         "venv": "env",                // Edit this to customize the venv folder path
         "path": "app",                // Edit this to customize the path to start the shell from
+        "bluefairy": "off",          // Repair/install must be able to fetch current yt-dlp
         "message": [
           "uv pip install gradio devicetorch",
           "uv pip install -r requirements.txt",
@@ -57,7 +70,7 @@ module.exports = {
         ]
       }
     },
-    // Step 6: Install system dependencies (ffmpeg, libsndfile, cmake, gfortran)
+    // Step 7: Install system dependencies (ffmpeg, libsndfile, cmake, gfortran)
     {
       "when": "{{platform === 'darwin'}}",
       "method": "shell.run",
@@ -88,7 +101,7 @@ module.exports = {
         ]
       }
     },
-    // Step 7: Notify user
+    // Step 8: Notify user
     {
       "method": "notify",
       "params": {

@@ -18,6 +18,7 @@ module.exports = {
       params: {
         venv: "env",
         path: "app",
+        bluefairy: "off",
         message: [
           "uv pip install -r requirements.txt",
           // yt-dlp is unpinned in requirements.txt, so a plain -r install won't
