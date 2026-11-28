@@ -695,31 +695,11 @@ def process_audio(
             except (PermissionError, OSError) as e:
                 print(f"Warning: Could not set permissions on {stable_path}: {e}. Continuing.")
 
-        available_backends = torchaudio.list_audio_backends()
-        print(f"Available backends: {available_backends}")
-        backends_to_try = ["ffmpeg", "soundfile", "sox_io"]
-        selected_backend = None
-        waveform = None
-        sr_orig = None
-        for backend in backends_to_try:
-            if backend not in available_backends:
-                print(f"Backend {backend} not available.")
-                continue
-            try:
-                # torchaudio.set_audio_backend(backend)
-                print(f"Using backend: {backend}")
-                waveform, sr_orig = torchaudio.load(stable_path)
-                print(f"Loaded audio with sample rate: {sr_orig}, Shape: {waveform.shape}")
-                if waveform.shape[-1] > 0:
-                    selected_backend = backend
-                    break
-                print(f"Backend {backend} produced empty waveform, trying next...")
-            except Exception as e:
-                print(f"Backend {backend} failed: {e}")
-                continue
-
-        if waveform is None or waveform.shape[-1] == 0:
-            raise ValueError("All backends failed to load audio with non-empty waveform")
+        audio, sr_orig = librosa.load(stable_path, sr=None, mono=False)
+        if audio.size == 0:
+            raise ValueError("The uploaded track is empty.")
+        waveform = torch.from_numpy(np.atleast_2d(audio))
+        print(f"Loaded audio with sample rate: {sr_orig}, Shape: {waveform.shape}")
 
         if torch.cuda.is_available():
             device = torch.device("cuda")
@@ -741,13 +721,7 @@ def process_audio(
         if sr_orig != sr:
             print(f"Resampling input from {sr_orig}Hz to {sr}Hz")
             waveform = torchaudio.functional.resample(waveform, sr_orig, sr)
-        waveform = waveform.to(device)
-        if waveform.dim() == 3 and waveform.shape[0] == 1:
-            waveform_input_for_sep = waveform.squeeze(0)
-        elif waveform.dim() == 2:
-            waveform_input_for_sep = waveform
-        else:
-            raise ValueError(f"Unexpected waveform dimension: {waveform.dim()}")
+        waveform_input_for_sep = waveform.to(device)
         if waveform_input_for_sep.shape[0] == 1:
             waveform_input_for_sep = waveform_input_for_sep.repeat(2, 1)
 
