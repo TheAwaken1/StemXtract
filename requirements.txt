@@ -5,7 +5,9 @@ diffq==0.2.4; python_version < "3.11"
 gradio==5.27.0
 matplotlib==3.10.1
 pedalboard==0.9.16
-scipy==1.15.2
+# SciPy 1.17 rewrote PROPACK in C, fixing the macOS loader failure in older wheels.
+scipy==1.17.1; sys_platform == "darwin" and python_version >= "3.11"
+scipy==1.15.2; sys_platform != "darwin" or python_version < "3.11"
 httpx>=0.24.0
 yt-dlp
  
