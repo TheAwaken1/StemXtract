@@ -1380,6 +1380,8 @@ def create_interface():
         processed_instrumental_path = gr.State(None)
         tempo_original = gr.State(None)
         tempo_edited = gr.State(None)
+        tempo_api_target_bpm = gr.Number(label="Target BPM", value=120, minimum=0,
+                                         maximum=300, precision=1, visible=False)
         tempo_api_speed = gr.Number(label="Speed", value=75, visible=False)
         vocal_edit_session = gr.State(None)
         blend_source_choices = ["Upload New Track", "Use Processed Vocals", "Use Processed Instrumental"]
@@ -1541,8 +1543,9 @@ def create_interface():
                         )
                         stretch_bpm = gr.Slider(0, 200, value=0, step=1, label="Target BPM",
                                                 info="0 keeps the original tempo.")
-                        stretch_target_bpm = gr.Number(label="Target BPM", value=120, minimum=0,
-                                                       maximum=300, precision=1, visible=False)
+                        stretch_target_bpm = gr.Number(label="Target BPM", value=0, minimum=0,
+                                                       maximum=300, precision=1, visible=False,
+                                                       info="0 keeps the original tempo.")
                         with gr.Accordion("Pitch and trimming", open=False):
                             stretch_pitch_shift = gr.Slider(-12, 12, value=0, step=1, label="Change key (semitones)")
                             stretch_trim_silence = gr.Checkbox(label="Trim silence", value=False)
@@ -1718,13 +1721,14 @@ def create_interface():
             bpm = slider_bpm if mode == "slider" else target_bpm
             return apply_tempo(audio_file, bpm, pitch_shift, trim_silence, 0, progress)
 
-        tempo_inputs = [audio_input, stretch_target_bpm, stretch_pitch_shift, stretch_trim_silence]
+        tempo_inputs = [audio_input, tempo_api_target_bpm, stretch_pitch_shift, stretch_trim_silence]
         tempo_outputs = [stretch_output, legacy_tempo_download, stretch_status, tempo_original, tempo_edited,
                          tempo_results, tempo_ab]
         run_with_feedback(
             stretch_btn, tempo_busy, "Applying tempo…",
             fn=apply_tempo_from_ui,
-            inputs=[*tempo_inputs, stretch_bpm, stretch_mode],
+            inputs=[audio_input, stretch_target_bpm, stretch_pitch_shift, stretch_trim_silence,
+                    stretch_bpm, stretch_mode],
             outputs=tempo_outputs, api_name=False,
         )
         gr.on(
@@ -1780,7 +1784,7 @@ def create_interface():
             concurrency_id="studio-render",
         )
 
-        session_settings = [audio_input, model_dropdown, task_dropdown, stretch_target_bpm,
+        session_settings = [audio_input, model_dropdown, task_dropdown, tempo_api_target_bpm,
                             stretch_pitch_shift, stretch_trim_silence]
 
         gr.on(
