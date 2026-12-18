@@ -12,6 +12,12 @@ StemXtract is a local Pinokio launcher for AI stem separation, remixing, and sin
 - Shift pitch, trim silence, apply effects, and compare original and edited audio
 - Export audio in MP3, WAV, or FLAC, including all stems as a ZIP
 
+## Updating YouTube downloads
+
+Stop StemXtract, choose **Update**, then **Start**. An older launcher may finish the migration on that first start. Allow time and disk space for another copy of PyTorch. Subsequent updates refresh yt-dlp in the current environment. Gradio stays at 5.27.0.
+
+For Python versions below 3.11, the launcher builds Python 3.11 in `app/.stemxtract-next` and checks the downloader and UI before switching. It leaves exports and model caches alone. If setup fails, retry **Update**. The original environment remains in place until the checks pass. After switching, the old environment is saved under `.stemxtract-backups`. To restore it manually, stop the app, move `app/env` aside and move the saved environment back to `app/env`. Start will retry migration on older Python versions.
+
 ## Use
 
 Open the app through Pinokio, install dependencies once, then choose **Start**. In **Add a song**, drop in an audio file, load a YouTube link, or open **Extract audio from video** to upload an MP4, MOV, MKV, WebM, or another supported video. The extracted audio appears in the song player for splitting, changing tempo, or downloading.

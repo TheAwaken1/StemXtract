@@ -1,6 +1,8 @@
 module.exports = {
   daemon: true,
   run: [
+    // An old Update process can pull these files while still executing its old steps.
+    ...require("./setup").steps({ launchOnly: true }),
     {
       method: "shell.run",
       params: {
