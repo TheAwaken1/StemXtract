@@ -9,5 +9,6 @@ pedalboard==0.9.16
 scipy==1.17.1; sys_platform == "darwin" and python_version >= "3.11"
 scipy==1.15.2; sys_platform != "darwin" or python_version < "3.11"
 httpx>=0.24.0
-yt-dlp
- 
+yt-dlp[default]>=2026.12.12; python_version >= "3.11"
+# Let older launchers finish pulling the Python 3.11 migration.
+yt-dlp; python_version < "3.11"

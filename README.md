@@ -11,9 +11,13 @@ StemXtract is a user-friendly application built with Gradio that allows you to:
 
 ## Installation
 
+Use Python 3.11 for current YouTube downloads. Pinokio users can stop StemXtract, choose **Update**, then **Start**. The first launch may finish upgrading an older Python environment. Gradio stays at 5.27.0.
+
+For a manual installation, install FFmpeg and run `python -m pip install --upgrade "yt-dlp[default]>=2026.12.12"` in your Python 3.11 environment to refresh the downloader. Python 3.10 can only install older releases.
+
 1.  **Clone the Repository:**
     ```bash
-    git clone [https://github.com/TheAwaken1/StemXtract.git](https://github.com/TheAwaken1/StemXtract.git)
+    git clone -b main https://github.com/TheAwaken1/StemXtract.git
     cd StemXtract
     ```
 

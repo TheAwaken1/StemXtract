@@ -1,4 +1,5 @@
 # Virtual Environment
+/.stemxtract-next/
 venv/
 */venv/
 .venv/
